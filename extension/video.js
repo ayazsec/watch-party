@@ -16,12 +16,19 @@
     void chrome.runtime.sendMessage({ to: 'top', kind: 'videoEvent', ...data }).catch(() => {});
   }
 
+  function visibleArea(candidate) {
+    const { left, top, right, bottom } = candidate.getBoundingClientRect();
+    if (getComputedStyle(candidate).visibility !== 'visible') return 0;
+    const width = Math.max(0, Math.min(right, innerWidth) - Math.max(left, 0));
+    const height = Math.max(0, Math.min(bottom, innerHeight) - Math.max(top, 0));
+    return Math.min(100000000, Math.round(width * height));
+  }
+
   function biggestVideo() {
     let best = null, bestArea = 2000;
     for (const candidate of document.querySelectorAll('video')) {
-      const { width, height } = candidate.getBoundingClientRect();
-      const area = width * height;
-      if (area > bestArea && getComputedStyle(candidate).visibility === 'visible') {
+      const area = visibleArea(candidate);
+      if (area > bestArea) {
         best = candidate;
         bestArea = area;
       }
@@ -73,7 +80,6 @@
     video = next;
     if (!video) return;
     for (const [name, handler] of Object.entries(events)) video.addEventListener(name, handler);
-    send({ action: 'found' });
   }
 
   window.addEventListener('keydown', (e) => {
@@ -169,12 +175,7 @@
       if (!active) { setRate(1); clearEffects(); ready(); }
       return;
     }
-    if (msg.kind === 'whoHasVideo') {
-      const next = biggestVideo();
-      if (next === video && video) send({ action: 'found' });
-      else attach(next);
-      return;
-    }
+    if (msg.kind === 'whoHasVideo') { discover(true); return; }
     if (!video || !active) return;
     if (msg.kind === 'effect') {
       if (msg.effect === 'countdown') displayCountdown();
@@ -199,10 +200,18 @@
     if (playing && video.paused) playSafe();
   });
 
-  void chrome.runtime.sendMessage({ to: 'top', kind: 'getState' }).catch(() => {});
-  attach(biggestVideo());
-  setInterval(() => attach(biggestVideo()), 1500);
+  let reportedArea;
+  function discover(force = false) {
+    attach(biggestVideo());
+    const area = video ? visibleArea(video) : 0;
+    if (!force && reportedArea === area) return;
+    reportedArea = area;
+    void chrome.runtime.sendMessage({ to: 'top', kind: 'playerDiscovery', area }).catch(() => {});
+  }
+
+  discover(true);
+  setInterval(discover, 1500);
   setInterval(() => {
-    if (video && active) send({ action: 'tick', time: video.currentTime, paused: video.paused, dur: video.duration });
+    if (video && active) send({ action: 'tick', time: video.currentTime, paused: video.paused, dur: Number.isFinite(video.duration) && video.duration <= 604800 ? video.duration : 0 });
   }, 5000);
 })();

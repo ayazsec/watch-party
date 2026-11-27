@@ -24,10 +24,6 @@ function logLine(room, type, text, extras = {}) {
   panelEvent(room.tabId, { type: 'line', item });
 }
 
-function player(tabId, message) {
-  void chrome.tabs.sendMessage(tabId, { to: 'frames', ...message }).catch(() => {});
-}
-
 function applyVideo(room, action, time, paused) {
   player(room.tabId, { kind: 'apply', action, time, paused });
 }
@@ -196,6 +192,7 @@ function playerEvent(room, msg) {
   if (action === 'buffering' || action === 'ready') {
     const on = action === 'buffering';
     control.waitingLocal = on;
+    control.bufferAt = time;
     void send(room, { t: 'buf', on, time });
     if (on) {
       logLine(room, 'system', 'Sənin videon yüklənir.');

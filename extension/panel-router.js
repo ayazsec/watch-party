@@ -24,7 +24,7 @@ function roomForPanel(room) {
   };
 }
 
-function playerAvailable(tabId) { return videoTabs.has(tabId); }
+function playerAvailable(tabId) { return !!selectedPlayer(tabId); }
 
 function snapshot(panel, tab) {
   const room = rooms.get(tab.id);

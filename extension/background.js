@@ -1,5 +1,5 @@
 // Otaq trafiki və video frame-ləri üçün service worker.
-importScripts('mqtt-lite.js', 'protocol.js', 'room-control.js', 'player-access.js', 'panel-router.js');
+importScripts('mqtt-lite.js', 'protocol.js', 'room-control.js', 'player-access.js', 'player-router.js', 'panel-router.js');
 
 const BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -11,7 +11,6 @@ const td = new TextDecoder('utf-8', { fatal: true });
 const ROOM_TTL = 12 * 60 * 60 * 1000;
 const CLOCK_MARGIN = 2 * 60 * 1000;
 const rooms = new Map(); // tabId -> room
-const videoTabs = new Set();
 void chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
 
 const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -285,6 +284,7 @@ function leaveRoom(tabId, silent) {
 }
 
 const startup = Promise.all([chrome.storage.session.get(null), accessStartup]).then(async ([state]) => {
+  for (const tabId of playerAccess.keys()) void refreshPlayers(tabId);
   await Promise.all(Object.entries(state).map(async ([key, data]) => {
     if (key === 'rooms') return chrome.storage.session.remove(key);
     if (!key.startsWith('room:')) return;
@@ -298,41 +298,9 @@ const startup = Promise.all([chrome.storage.session.get(null), accessStartup]).t
 }).catch(() => {});
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  videoTabs.delete(tabId);
   shortcuts.delete(tabId);
   if (starting.has(tabId)) leaveRoom(tabId);
   else void startup.then(() => leaveRoom(tabId));
-});
-
-chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (change.status === 'loading' && videoTabs.delete(tabId)) panelEvent(tabId, { type: 'video', hasVideo: false });
-});
-
-chrome.runtime.onMessage.addListener((msg, sender) => {
-  const tab = sender.tab;
-  if (sender.id !== chrome.runtime.id || !Number.isInteger(tab?.id) || msg?.to !== 'top') return;
-  if (msg.kind === 'shortcut' && msg.k === 'Enter' && rooms.get(tab.id)?.ready) {
-    openPartyPanel(tab, 'chat');
-    return;
-  }
-  void startup.then(() => {
-    const room = rooms.get(tab.id);
-    if (msg.kind === 'getState') {
-      void chrome.tabs.sendMessage(tab.id, { to: 'frames', kind: 'partyState', active: !!room?.ready },
-        { frameId: sender.frameId }).catch(() => {});
-      return;
-    }
-    if (msg.kind !== 'videoEvent') return;
-    if (msg.action === 'found') {
-      if (!videoTabs.has(tab.id)) {
-        videoTabs.add(tab.id);
-        panelEvent(tab.id, { type: 'video', hasVideo: true });
-      }
-      if (room?.ready) player(tab.id, { kind: 'partyState', active: true });
-      return;
-    }
-    if (room?.ready && live(room)) playerEvent(room, msg);
-  }).catch(() => {});
 });
 
 chrome.action.onClicked.addListener((tab) => {

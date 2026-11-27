@@ -29,7 +29,11 @@ const accessStartup = chrome.storage.session.get(null).then((state) => {
 }).catch(() => {});
 
 function clearAccess(tabId) {
-  if (!playerAccess.delete(tabId)) return;
+  const access = playerAccess.get(tabId);
+  if (!access) return;
+  access.documents.clear();
+  updateSelection(tabId, access);
+  playerAccess.delete(tabId);
   void chrome.storage.session.remove(accessKey(tabId)).catch(() => {});
   panelEvent(tabId, { type: 'iframe-options', origins: [] });
 }
@@ -90,13 +94,20 @@ async function injectPlayers(tabId, access) {
   for (const [frameId, old] of access.documents) {
     if (eligible.get(frameId)?.documentId !== old.documentId) access.documents.delete(frameId);
   }
+  updateSelection(tabId, access);
   await Promise.all([...eligible].map(async ([frameId, frame]) => {
     if (access.documents.get(frameId)?.documentId === frame.documentId) return;
     access.documents.set(frameId, frame);
     try {
       await chrome.scripting.executeScript({ target: { tabId, documentIds: [frame.documentId] }, files: ['video.js'] });
+      if (playerAccess.get(tabId) === access && access.documents.get(frameId) === frame) {
+        sendToPlayer(tabId, frame, { kind: 'whoHasVideo' });
+      }
     } catch {
-      if (access.documents.get(frameId) === frame) access.documents.delete(frameId);
+      if (access.documents.get(frameId) === frame) {
+        access.documents.delete(frameId);
+        updateSelection(tabId, access);
+      }
     }
   }));
 }
@@ -109,6 +120,7 @@ async function activatePlayer(tabId) {
   const existing = playerAccess.get(tabId);
   if (existing?.origin !== origin) {
     const access = makeAccess(origin);
+    if (existing) clearAccess(tabId);
     playerAccess.set(tabId, access);
     await saveAccess(tabId, access);
   }
@@ -134,6 +146,7 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url, documentLif
     if (frameId === 0 && mainOrigin(url) !== access.origin) { clearAccess(tabId); return; }
     if (frameId === 0) access.documents.clear();
     else access.documents.delete(frameId);
+    updateSelection(tabId, access);
   });
 });
 
