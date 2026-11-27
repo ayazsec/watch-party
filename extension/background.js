@@ -78,7 +78,10 @@ function persist(room) {
   return chrome.storage.session.set({ [storageKey(room.tabId)]: {
     tabId: room.tabId, code: room.code, name: room.name, role: room.role,
     identity: room.identity.saved, seq: room.seq, replay: [...room.replay], stats: room.stats,
-    control: { history: room.control.history, destination: room.control.destination, order: [...room.control.order] },
+    control: {
+      history: room.control.history, destination: room.control.destination, order: [...room.control.order],
+      lastCommand: room.control.lastCommand,
+    },
   } });
 }
 
@@ -90,19 +93,19 @@ function enqueue(room, work) {
   return result;
 }
 
-function send(room, data) {
+function send(room, data, at) {
   if (!validData(data) || (HOST_ONLY.has(data.t) && room.myId !== room.hostId) || !live(room) || !room.clients.length) return Promise.resolve();
-  return enqueue(room, () => publish(room, data));
+  return enqueue(room, () => publish(room, data, false, at));
 }
 
-async function publish(room, data, leaving = false) {
+async function publish(room, data, leaving = false, at) {
   const now = Date.now();
   if ((!leaving && !live(room)) || now >= room.expiresAt || room.seq >= MAX_SENDS) return;
   room.sendBudget = Math.min(32, room.sendBudget + (now - room.budgetAt) * 0.016);
   room.budgetAt = now;
   if (room.sendBudget < 1 && !leaving) return;
   room.sendBudget--;
-  const fields = [++room.seq, now, room.myId, room.name, data];
+  const fields = [++room.seq, at ?? now, room.myId, room.name, data];
   const sig = new Uint8Array(await crypto.subtle.sign(SIGNATURE, room.identity.key, signedBytes(room, fields)));
   const payload = await seal(room, [...fields, b64(sig)]);
   await persist(room);
@@ -249,6 +252,7 @@ async function startRoom(tabId, state, restoring = false) {
     room.ready = true;
     if (!restoring) logLine(room, 'system', role === 'host' ? 'Otaq hazırdır. Dəvəti dostuna göndər.' : 'Otağa qoşuldun.');
     player(tabId, { kind: 'partyState', active: true });
+    flushVideo(room);
     player(tabId, { kind: 'whoHasVideo' });
     try { await persist(room); }
     catch { leaveRoom(tabId, true); return { ok: false, error: 'Otaq vəziyyətini saxlamaq alınmadı.' }; }

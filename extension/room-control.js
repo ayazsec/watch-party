@@ -7,6 +7,7 @@ function roomControl(saved = {}) {
     history: (saved.history || []).slice(-HISTORY_LIMIT), destination: saved.destination || null,
     duration: 0, lastTick: 0, waiting: new Map(), resumeAt: 0, cdPendingUntil: 0,
     typing: new Map(), latSent: new Map(), rtts: [], oneWay: 0.4, order: new Map(saved.order),
+    lastCommand: saved.lastCommand || null, pendingVideo: null,
   };
 }
 
@@ -28,12 +29,50 @@ function applyVideo(room, action, time, paused) {
   player(room.tabId, { kind: 'apply', action, time, paused });
 }
 
+function flushVideo(room) {
+  const pending = room.control.pendingVideo;
+  if (!pending || !room.ready || !selectedPlayer(room.tabId)) return;
+  room.control.pendingVideo = null;
+  applyVideo(room, pending.action, pending.time, pending.paused);
+}
+
+function applyOrQueueVideo(room, { action, time, paused }) {
+  const control = room.control;
+  const previous = control.pendingVideo;
+  if (action === 'seek' && paused == null && previous) {
+    paused = previous.action === 'pause' ? true : previous.action === 'play' ? false : previous.paused;
+  }
+  control.pendingVideo = { action, time, paused };
+  flushVideo(room);
+}
+
+function acceptCommand(room, { at, from }) {
+  const last = room.control.lastCommand;
+  if (last?.from === from) at = Math.max(at, last.at); // The receive lane already checked the sequence.
+  else if (last && (at < last.at || (at === last.at && from < last.from))) return false;
+  room.control.lastCommand = { at, from };
+  return true;
+}
+
+function playbackStamp(room) {
+  // A response follows the last command we saw, including when our clock runs behind.
+  const now = Date.now();
+  return Math.min(now + CLOCK_SKEW, Math.max(now, (room.control.lastCommand?.at ?? 0) + 1));
+}
+
+function sendCommand(room, data) {
+  const at = playbackStamp(room);
+  room.control.lastCommand = { at, from: room.myId };
+  void send(room, data, at);
+}
+
 function countStat(room, key, delta = 1) {
   room.stats[key] += delta;
 }
 
 function playCountdown(room, time) {
   clearTimeout(room.control.countdown);
+  room.control.pendingVideo = null;
   applyVideo(room, 'pause', time);
   room.control.countdownUntil = Date.now() + 3000;
   player(room.tabId, { kind: 'effect', effect: 'countdown' });
@@ -102,6 +141,7 @@ function receiveRoomEvent(room, event) {
       room.stats.reacts[m.e] = (room.stats.reacts[m.e] || 0) + 1;
       break;
     case 'cd':
+      if (!acceptCommand(room, m)) break;
       logLine(room, 'system', who(m) + ' geri sayım başlatdı.');
       playCountdown(room, m.time);
       break;
@@ -111,6 +151,7 @@ function receiveRoomEvent(room, event) {
       panelEvent(room.tabId, { type: 'destination', url: control.destination });
       break;
     case 'buf':
+      if (m.at <= (control.lastCommand?.at ?? 0)) break;
       if (m.on) {
         if (!control.waiting.size) applyVideo(room, 'pause');
         control.waiting.set(m.from, who(m));
@@ -124,6 +165,7 @@ function receiveRoomEvent(room, event) {
       break;
     case 'tick':
       if (room.role !== 'guest' || m.from !== room.hostId) break;
+      if (m.at <= (control.lastCommand?.at ?? 0)) break;
       if (!control.waiting.size && !control.waitingLocal && Date.now() > (control.countdownUntil || 0)) {
         player(room.tabId, {
           kind: 'drift', target: m.time + (m.paused ? 0 : control.oneWay),
@@ -145,9 +187,10 @@ function receiveRoomEvent(room, event) {
       break;
     }
     case 'video':
+      if (!acceptCommand(room, m)) break;
       control.waiting.clear();
       cancelCountdown(room);
-      applyVideo(room, m.action, m.time, m.paused);
+      applyOrQueueVideo(room, m);
       logLine(room, 'system', videoLine(who(m), m.action, m.time));
       break;
   }
@@ -177,14 +220,16 @@ function playerEvent(room, msg) {
     const now = Date.now();
     if (!paused && control.lastTick) countStat(room, 'watched', Math.min(6, (now - control.lastTick) / 1000));
     control.lastTick = now;
-    if (room.role === 'host' && now > (control.countdownUntil || 0)) void send(room, { t: 'tick', time, paused, dur });
+    if (room.role === 'host' && !control.waiting.size && !control.waitingLocal && now > (control.countdownUntil || 0)) {
+      void send(room, { t: 'tick', time, paused, dur }, playbackStamp(room));
+    }
     return;
   }
   if (!playTime(time)) return;
   if (action === 'cdTime') {
     if (Date.now() > control.cdPendingUntil) return;
     control.cdPendingUntil = 0;
-    void send(room, { t: 'cd', time });
+    sendCommand(room, { t: 'cd', time });
     logLine(room, 'system', 'Geri sayım başladı.');
     playCountdown(room, time);
     return;
@@ -193,7 +238,7 @@ function playerEvent(room, msg) {
     const on = action === 'buffering';
     control.waitingLocal = on;
     control.bufferAt = time;
-    void send(room, { t: 'buf', on, time });
+    void send(room, { t: 'buf', on, time }, playbackStamp(room));
     if (on) {
       logLine(room, 'system', 'Sənin videon yüklənir.');
       countStat(room, 'waits');
@@ -203,7 +248,7 @@ function playerEvent(room, msg) {
   if (!VIDEO_ACTIONS.includes(action)) return;
   control.waiting.clear();
   cancelCountdown(room);
-  void send(room, { t: 'video', action, time, paused });
+  sendCommand(room, { t: 'video', action, time, paused });
   logLine(room, 'system', videoLine('Sən', action, time));
   panelEvent(room.tabId, { type: 'chips', on: action === 'pause' });
 }

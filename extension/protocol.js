@@ -1,7 +1,7 @@
 ﻿// Wire validation and sender authentication for v4 rooms.
 const VIDEO_ACTIONS = ['play', 'pause', 'seek'];
 const HOST_ONLY = new Set(['tick', 'where', 'latr']);
-const ORDERED_LANES = Object.freeze({ video: 'playback', cd: 'playback', tick: 'playback', buf: 'buffering', where: 'destination' });
+const ORDERED_LANES = Object.freeze({ video: 'command', cd: 'command', tick: 'tick', buf: 'buffering', where: 'destination' });
 const REACTIONS = ['😂', '😱', '❤️', '🔥', '👏', '😢'];
 const MAX_CIPHERTEXT = 8192;
 const MAX_SENDS = 2 ** 20;
@@ -82,7 +82,7 @@ async function verifyEnvelope(room, wire) {
   try {
     const key = room.verifyKeys.get(from) || await crypto.subtle.importKey('raw', raw, SIGNING, false, ['verify']);
     if (!await crypto.subtle.verify(SIGNATURE, key, sig, signedBytes(room, wire.slice(0, 5)))) return null;
-    return { ...d, n, from, seq, key };
+    return { ...d, n, from, seq, at, key };
   } catch {
     return null;
   }

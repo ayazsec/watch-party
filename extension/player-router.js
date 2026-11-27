@@ -25,13 +25,17 @@ function updateSelection(tabId, access) {
   if (room) {
     if (room.control.waitingLocal) {
       room.control.waitingLocal = false;
-      void send(room, { t: 'buf', on: false, time: room.control.bufferAt });
+      void send(room, { t: 'buf', on: false, time: room.control.bufferAt }, playbackStamp(room));
     }
     room.control.lastTick = 0;
     room.control.cdPendingUntil = 0;
     cancelCountdown(room);
   }
-  if (selected) sendToPlayer(tabId, selected, { kind: 'partyState', active: !!room?.ready && live(room) });
+  if (selected) {
+    const active = !!room?.ready && live(room);
+    sendToPlayer(tabId, selected, { kind: 'partyState', active });
+    if (active) flushVideo(room);
+  }
   panelEvent(tabId, { type: 'video', hasVideo: !!selected });
 }
 

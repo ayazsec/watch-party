@@ -109,9 +109,10 @@ async function panelCommand(panel, data, tab) {
       break;
     case 'jump':
       if (!playTime(data.time) || (control.duration && data.time > control.duration)) return { error: 'Bu vaxt videonun xaricindədir.' };
+      control.waiting.clear();
       cancelCountdown(room);
-      applyVideo(room, 'seek', data.time);
-      void send(room, { t: 'video', action: 'seek', time: data.time });
+      applyOrQueueVideo(room, { action: 'seek', time: data.time });
+      sendCommand(room, { t: 'video', action: 'seek', time: data.time });
       logLine(room, 'system', videoLine('Sən', 'seek', data.time));
       break;
     case 'share': {
