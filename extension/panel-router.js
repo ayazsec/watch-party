@@ -65,7 +65,7 @@ async function panelCommand(panel, data, tab) {
     case 'create': case 'join': {
       if (!isName(data.name)) return { error: 'Əvvəl adını yaz.' };
       const role = data.kind === 'create' ? 'host' : 'guest';
-      const result = await startRoom(tab.id, { role, name: data.name.trim(), code: role === 'host' ? newCode() : data.code });
+      const result = await startRoom(tab.id, { role, name: data.name.trim(), code: data.code });
       if (!result.ok) return { error: result.error || 'Otaq açılmadı.' };
       return { refresh: true };
     }

@@ -6,7 +6,7 @@ function roomControl(saved = {}) {
   return {
     history: (saved.history || []).slice(-HISTORY_LIMIT), destination: saved.destination || null,
     duration: 0, lastTick: 0, waiting: new Map(), resumeAt: 0, cdPendingUntil: 0,
-    typing: new Map(), latSent: new Map(), rtts: [], oneWay: 0.4, order: new Map(),
+    typing: new Map(), latSent: new Map(), rtts: [], oneWay: 0.4, order: new Map(saved.order),
   };
 }
 
@@ -68,14 +68,6 @@ function resumeIfReady(room) {
   }
 }
 
-function latest(room, m, lane = m.t) {
-  const id = m.from + '|' + lane;
-  const seen = room.control.order.get(id) || 0;
-  if (seen >= m.seq) return false;
-  room.control.order.set(id, m.seq);
-  return true;
-}
-
 function receiveRoomEvent(room, event) {
   if (event.type === 'members') { panelEvent(room.tabId, event); return; }
   if (event.type === 'status') {
@@ -114,17 +106,15 @@ function receiveRoomEvent(room, event) {
       room.stats.reacts[m.e] = (room.stats.reacts[m.e] || 0) + 1;
       break;
     case 'cd':
-      if (!latest(room, m, 'playback')) break;
       logLine(room, 'system', who(m) + ' geri sayım başlatdı.');
       playCountdown(room, m.time);
       break;
     case 'where':
-      if (room.role === 'host' || !latest(room, m)) break;
+      if (room.role === 'host' || m.from !== room.hostId) break;
       control.destination = safeDestination(m.url);
       panelEvent(room.tabId, { type: 'destination', url: control.destination });
       break;
     case 'buf':
-      if (!latest(room, m)) break;
       if (m.on) {
         if (!control.waiting.size) applyVideo(room, 'pause');
         control.waiting.set(m.from, who(m));
@@ -137,7 +127,7 @@ function receiveRoomEvent(room, event) {
       }
       break;
     case 'tick':
-      if (room.role !== 'guest' || !latest(room, m, 'playback')) break;
+      if (room.role !== 'guest' || m.from !== room.hostId) break;
       if (!control.waiting.size && !control.waitingLocal && Date.now() > (control.countdownUntil || 0)) {
         player(room.tabId, {
           kind: 'drift', target: m.time + (m.paused ? 0 : control.oneWay),
@@ -159,7 +149,6 @@ function receiveRoomEvent(room, event) {
       break;
     }
     case 'video':
-      if (!latest(room, m, 'playback')) break;
       control.waiting.clear();
       cancelCountdown(room);
       applyVideo(room, m.action, m.time, m.paused);
@@ -242,6 +231,9 @@ function safeDestination(input) {
 
 function shareableOrigin(input) {
   if (!textWithin(input, 8192)) return null;
-  try { return safeDestination(new URL(input).origin); }
+  try {
+    const url = new URL(input);
+    return url.protocol === 'https:' && !url.username && !url.password ? safeDestination(url.origin) : null;
+  }
   catch { return null; }
 }

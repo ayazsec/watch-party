@@ -24,25 +24,26 @@ function decode64(value, length) {
 }
 
 function parseInvite(code) {
-  if (typeof code !== 'string' || code.length !== 80) return null;
-  const [version, id, secret, expires] = code.split('.');
+  if (typeof code !== 'string' || code.length !== 168) return null;
+  const [version, id, secret, expires, hostId] = code.split('.');
   if (version !== 'v4' || !/^\d{10}$/.test(expires)) return null;
   const roomId = decode64(id, 16);
   const inviteSecret = decode64(secret, 32);
+  const hostPublic = decode64(hostId, 65);
   const expiresAt = Number(expires) * 1000;
   if (expiresAt <= Date.now() || expiresAt > Date.now() + ROOM_TTL + CLOCK_MARGIN) return null;
-  return roomId && inviteSecret ? { roomId, inviteSecret, expiresAt, topic: 'birlikde-izle/v4/' + id } : null;
+  return roomId && inviteSecret && hostPublic?.[0] === 4 ? { roomId, inviteSecret, expiresAt, hostId, hostPublic, topic: 'birlikde-izle/v4/' + id } : null;
 }
 
-function newCode() {
+function newCode(hostId) {
   return ['v4', b64(crypto.getRandomValues(new Uint8Array(16))), b64(crypto.getRandomValues(new Uint8Array(32))),
-    Math.floor((Date.now() + ROOM_TTL) / 1000)].join('.');
+    Math.floor((Date.now() + ROOM_TTL) / 1000), hostId].join('.');
 }
 
-async function deriveKey({ roomId, inviteSecret, expiresAt }) {
+async function deriveKey({ roomId, inviteSecret, expiresAt, hostId }) {
   const key = await crypto.subtle.importKey('raw', inviteSecret, 'HKDF', false, ['deriveKey']);
   return crypto.subtle.deriveKey({
-    name: 'HKDF', hash: 'SHA-256', salt: roomId, info: te.encode('birlikde-izle/v4/aes-gcm|' + expiresAt),
+    name: 'HKDF', hash: 'SHA-256', salt: roomId, info: te.encode('birlikde-izle/v4/aes-gcm|' + expiresAt + '|' + hostId),
   }, key, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
@@ -78,7 +79,7 @@ function persist(room) {
   return chrome.storage.session.set({ [storageKey(room.tabId)]: {
     tabId: room.tabId, code: room.code, name: room.name, role: room.role,
     identity: room.identity.saved, seq: room.seq, replay: [...room.replay], stats: room.stats,
-    control: { history: room.control.history, destination: room.control.destination },
+    control: { history: room.control.history, destination: room.control.destination, order: [...room.control.order] },
   } });
 }
 
@@ -91,7 +92,7 @@ function enqueue(room, work) {
 }
 
 function send(room, data) {
-  if (!validData(data) || !live(room) || !room.clients.length) return Promise.resolve();
+  if (!validData(data) || (HOST_ONLY.has(data.t) && room.myId !== room.hostId) || !live(room) || !room.clients.length) return Promise.resolve();
   return enqueue(room, () => publish(room, data));
 }
 
@@ -119,10 +120,17 @@ async function onIncoming(room, payload) {
   const previous = room.replay.get(m.from);
   const next = advanceReplay(previous, seq);
   if (!next) return;
+  const lane = ORDERED_LANES[m.t];
+  const orderKey = lane ? m.from + '|' + lane : null;
+  const order = orderKey ? room.control.order.get(orderKey) : null;
+  if (orderKey && seq <= (order || 0)) return;
+  if (orderKey) room.control.order.set(orderKey, seq);
   room.replay.set(m.from, next);
   try {
     await persist(room);
   } catch {
+    if (orderKey && order != null) room.control.order.set(orderKey, order);
+    else if (orderKey) room.control.order.delete(orderKey);
     if (previous) room.replay.set(m.from, previous);
     else room.replay.delete(m.from);
     return;
@@ -201,21 +209,29 @@ function heartbeat(room) {
 const starting = new Map();
 
 async function startRoom(tabId, state, restoring = false) {
-  const { code, name, role } = state;
-  const invite = parseInvite(code);
-  if (!invite || !isName(name)) return { ok: false, error: 'Adı və v4 dəvətini yoxla. Dəvətin müddəti bitmiş ola bilər.' };
+  const { name, role } = state;
+  if (!isName(name) || !['host', 'guest'].includes(role)) return { ok: false, error: 'Adı və v4 dəvətini yoxla. Dəvətin müddəti bitmiş ola bilər.' };
   if (starting.has(tabId) || rooms.has(tabId)) return { ok: false, error: 'Bu tabda artıq otaq açıqdır.' };
   const pending = {};
   starting.set(tabId, pending);
   try {
-    const [key, identity] = await Promise.all([deriveKey(invite), senderIdentity(state.identity)]);
+    const identity = await senderIdentity(state.identity);
+    const code = role === 'host' && !restoring ? newCode(identity.id) : state.code;
+    const invite = parseInvite(code);
+    if (!invite || (role === 'host' && invite.hostId !== identity.id)) {
+      return { ok: false, error: 'Dəvət yanlışdır və ya müddəti bitib.' };
+    }
+    const [key, hostKey] = await Promise.all([
+      deriveKey(invite),
+      crypto.subtle.importKey('raw', invite.hostPublic, SIGNING, false, ['verify']),
+    ]);
     if (starting.get(tabId) !== pending) return { ok: false };
     const room = {
-      tabId, code, name, role, identity, myId: identity.id, key, topic: invite.topic, expiresAt: invite.expiresAt,
+      tabId, code, name, role, identity, myId: identity.id, key, hostId: invite.hostId, topic: invite.topic, expiresAt: invite.expiresAt,
       aad: te.encode('v4|' + invite.topic),
       clients: [], sockets: new Set(), retries: new Set(), members: new Map(),
       ready: restoring, gotAnswer: false, queue: Promise.resolve(), queued: 0,
-      verifyKeys: new Map(), replay: new Map(state.replay), seq: state.seq || 0, sendBudget: 32, budgetAt: Date.now(),
+      verifyKeys: new Map([[invite.hostId, hostKey]]), replay: new Map(state.replay), seq: state.seq || 0, sendBudget: 32, budgetAt: Date.now(),
       control: roomControl(state.control),
       stats: state.stats || { start: Date.now(), watched: 0, msgs: 0, waits: 0, reacts: {} },
     };

@@ -1,5 +1,7 @@
 ﻿// Wire validation and sender authentication for v4 rooms.
 const VIDEO_ACTIONS = ['play', 'pause', 'seek'];
+const HOST_ONLY = new Set(['tick', 'where', 'latr']);
+const ORDERED_LANES = Object.freeze({ video: 'playback', cd: 'playback', tick: 'playback', buf: 'buffering', where: 'destination' });
 const REACTIONS = ['😂', '😱', '❤️', '🔥', '👏', '😢'];
 const MAX_CIPHERTEXT = 8192;
 const MAX_SENDS = 2 ** 20;
@@ -71,6 +73,7 @@ async function verifyEnvelope(room, wire) {
   const now = Date.now();
   if (!Number.isSafeInteger(seq) || seq < 1 || seq > MAX_SENDS || !Number.isSafeInteger(at) ||
       at < now - MAX_MESSAGE_AGE || at > now + CLOCK_SKEW || from === room.myId || !isName(n) || !validData(d)) return null;
+  if (HOST_ONLY.has(d.t) && from !== room.hostId) return null;
   const raw = decode64(from, 65);
   const sig = decode64(signature, 64);
   if (!raw || !sig || raw[0] !== 4) return null;
