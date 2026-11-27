@@ -1,5 +1,5 @@
 // Otaq trafiki və video frame-ləri üçün service worker.
-importScripts('mqtt-lite.js');
+importScripts('mqtt-lite.js', 'protocol.js');
 
 const BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -7,7 +7,7 @@ const BROKERS = [
   'wss://test.mosquitto.org:8081',
 ];
 const te = new TextEncoder();
-const td = new TextDecoder();
+const td = new TextDecoder('utf-8', { fatal: true });
 const ROOM_TTL = 12 * 60 * 60 * 1000;
 const CLOCK_MARGIN = 2 * 60 * 1000;
 const rooms = new Map(); // tabId -> room
@@ -65,131 +65,223 @@ function toTab(tabId, ev) {
   chrome.tabs.sendMessage(tabId, { to: 'top', kind: 'room:event', ev }, { frameId: 0 }).catch(() => {});
 }
 const memberCount = (room) => room.members.size + 1;
-const persist = () => {
-  const list = [...rooms.values()].map((r) => ({ tabId: r.tabId, code: r.code, name: r.name, role: r.role, myId: r.myId }));
-  chrome.storage.session.set({ rooms: list }).catch(() => {});
-};
+const storageKey = (tabId) => 'room:' + tabId;
+const current = (room) => rooms.get(room.tabId) === room;
+const live = (room) => current(room) && Date.now() < room.expiresAt;
 
-async function send(room, obj) {
-  if (Date.now() >= room.expiresAt) return;
-  obj.mid = rnd(8); obj.from = room.myId; obj.n = room.name;
-  room.seen.add(obj.mid);
-  const payload = await seal(room, obj);
-  room.clients.forEach((c) => { try { c.publish(room.topic, payload); } catch (e) {} });
+function persist(room) {
+  if (!current(room)) return Promise.resolve();
+  return chrome.storage.session.set({ [storageKey(room.tabId)]: {
+    tabId: room.tabId, code: room.code, name: room.name, role: room.role,
+    identity: room.identity.saved, seq: room.seq, replay: [...room.replay], stats: room.stats,
+  } });
 }
 
-async function onIncoming(room, u8) {
-  if (Date.now() >= room.expiresAt) return;
-  const m = await open(room, u8);
-  if (!m || m.from === room.myId || !m.mid || room.seen.has(m.mid)) return;
-  room.seen.add(m.mid);
-  if (room.seen.size > 500) room.seen = new Set([...room.seen].slice(-250));
+function enqueue(room, work) {
+  if (room.queued >= 64) return Promise.resolve();
+  room.queued++;
+  const result = room.queue.then(work).catch(() => {}).finally(() => { room.queued--; });
+  room.queue = result;
+  return result;
+}
 
-  const known = room.members.has(m.from);
-  if (m.t === 'bye') {
-    if (!known) return;
-    room.members.delete(m.from);
-    toTab(room.tabId, { type: 'members', n: memberCount(room) });
-    toTab(room.tabId, { type: 'msg', m });
+function send(room, data) {
+  if (!validData(data) || !live(room) || !room.clients.length) return Promise.resolve();
+  return enqueue(room, () => publish(room, data));
+}
+
+async function publish(room, data, leaving = false) {
+  const now = Date.now();
+  if ((!leaving && !live(room)) || now >= room.expiresAt || room.seq >= MAX_SENDS) return;
+  room.sendBudget = Math.min(32, room.sendBudget + (now - room.budgetAt) * 0.016);
+  room.budgetAt = now;
+  if (room.sendBudget < 1 && !leaving) return;
+  room.sendBudget--;
+  const fields = [++room.seq, now, room.myId, room.name, data];
+  const sig = new Uint8Array(await crypto.subtle.sign(SIGNATURE, room.identity.key, signedBytes(room, fields)));
+  const payload = await seal(room, [...fields, b64(sig)]);
+  await persist(room);
+  if ((leaving || live(room)) && Date.now() < room.expiresAt) {
+    for (const client of room.clients) client.publish(room.topic, payload);
+  }
+}
+
+async function onIncoming(room, payload) {
+  if (!live(room)) return;
+  const m = await verifyEnvelope(room, await open(room, payload));
+  if (!m || !live(room)) return;
+  const { key, seq, ...message } = m;
+  const previous = room.replay.get(m.from);
+  const next = advanceReplay(previous, seq);
+  if (!next) return;
+  room.replay.set(m.from, next);
+  try {
+    await persist(room);
+  } catch {
+    if (previous) room.replay.set(m.from, previous);
+    else room.replay.delete(m.from);
     return;
   }
-  room.members.set(m.from, { name: m.n, last: Date.now() });
+  if (!live(room)) return;
+  room.verifyKeys.set(m.from, key);
+  const known = room.members.get(m.from);
+  if (m.t === 'bye') {
+    if (!known || seq < known.seq) return;
+    room.members.delete(m.from);
+    toTab(room.tabId, { type: 'members', n: memberCount(room) });
+    toTab(room.tabId, { type: 'msg', m: message });
+    return;
+  }
+  if (!known && seq < next.high) return;
+  room.members.set(m.from, { name: m.n, last: Date.now(), seq: next.high });
   if (!known) toTab(room.tabId, { type: 'members', n: memberCount(room) });
-  if (m.t === 'hello') send(room, { t: 'here' });
-  if (m.t === 'here' || m.t === 'hello') room.gotAnswer = true;
-  if (m.t === 'ping') return;
-  if (m.t === 'here' && known) return;
-  toTab(room.tabId, { type: 'msg', m });
+  if (m.t === 'hello') void send(room, { t: 'here' });
+  room.gotAnswer = true;
+  if (m.t === 'ping' || (m.t === 'here' && known)) return;
+  toTab(room.tabId, { type: 'msg', m: message });
 }
 
 async function connectBroker(room, url) {
-  // Brauzer qəfil bağlansa, server bizim yerimizə "çıxdı" mesajı göndərir (eyni mid → bir dəfə göstərilir)
-  const will = { topic: room.topic, payload: await seal(room, { t: 'bye', mid: room.willMid, from: room.myId, n: room.name }) };
-  const c = new MqttLite({ url, clientId: 'bi-' + rnd(6), keepalive: 30, will });
-  c.onmessage = (topic, payload) => { if (rooms.get(room.tabId) === room) onIncoming(room, payload); };
-  c.onclose = () => {
-    room.clients = room.clients.filter((x) => x !== c);
-    if (rooms.get(room.tabId) !== room) return;
-    if (!room.clients.length) toTab(room.tabId, { type: 'status', text: 'Bağlantı kəsildi, yenidən qoşulur...' });
-    setTimeout(() => { if (rooms.get(room.tabId) === room) connectBroker(room, url).catch(() => {}); }, 3000);
+  if (!live(room)) return;
+  const client = new MqttLite(url, 'bi-' + rnd(8), room.topic);
+  room.sockets.add(client);
+  let retryTimer;
+  const retry = () => {
+    room.sockets.delete(client);
+    room.clients = room.clients.filter((other) => other !== client);
+    if (!live(room) || retryTimer) return;
+    if (!room.clients.length && room.ready) toTab(room.tabId, { type: 'status', text: 'Bağlantı kəsildi, yenidən qoşulur…' });
+    retryTimer = setTimeout(() => {
+      room.retries.delete(retryTimer);
+      void connectBroker(room, url);
+    }, 3000);
+    room.retries.add(retryTimer);
   };
-  await c.connect(10000);
-  if (rooms.get(room.tabId) !== room) { c.end(); return; }
-  c.subscribe(room.topic);
-  const wasEmpty = room.clients.length === 0;
-  room.clients.push(c);
-  if (wasEmpty && room.ready) toTab(room.tabId, { type: 'status', text: '' });
+  client.onmessage = (topic, payload) => {
+    if (live(room) && topic === room.topic && payload.length >= 28 && payload.length <= MAX_CIPHERTEXT) {
+      void enqueue(room, () => onIncoming(room, payload));
+    }
+  };
+  client.onclose = retry;
+  try {
+    await client.connect();
+  } catch {
+    retry();
+    return;
+  }
+  if (!live(room)) return client.end();
+  const recovered = room.ready && room.clients.length === 0;
+  room.clients.push(client);
+  if (recovered) {
+    toTab(room.tabId, { type: 'status', text: '' });
+    void send(room, { t: 'hello' });
+  }
 }
 
-async function startRoom(tabId, { code, name, role, myId }, restoring) {
+function heartbeat(room) {
+  if (!live(room)) return;
+  void send(room, { t: 'ping' });
+  const now = Date.now();
+  for (const [id, member] of room.members) {
+    if (now - member.last <= 65000) continue;
+    room.members.delete(id);
+    toTab(room.tabId, { type: 'msg', m: { t: 'bye', from: id, n: member.name } });
+    toTab(room.tabId, { type: 'members', n: memberCount(room) });
+  }
+}
+
+const starting = new Map();
+
+async function startRoom(tabId, state, restoring = false) {
+  const { code, name, role } = state;
   const invite = parseInvite(code);
-  if (!invite) return { ok: false, error: 'Dəvət yanlışdır və ya müddəti bitib.' };
-  leaveRoom(tabId, true);
-  const room = {
-    tabId, code, name, role, myId: myId || rnd(6), willMid: rnd(8),
-    key: await deriveKey(invite), topic: invite.topic, expiresAt: invite.expiresAt, aad: te.encode('v4|' + invite.topic),
-    clients: [], members: new Map(), seen: new Set(), ready: false, gotAnswer: false,
-    stats: { start: Date.now(), watched: 0, msgs: 0, waits: 0, reacts: {} },
-  };
-  rooms.set(tabId, room);
-  room.expiryTimer = setTimeout(() => {
-    if (rooms.get(tabId) !== room) return;
-    toTab(tabId, { type: 'expired' });
-    leaveRoom(tabId, true);
-  }, room.expiresAt - Date.now());
-  const results = await Promise.allSettled(BROKERS.map((u) => connectBroker(room, u)));
-  if (rooms.get(tabId) !== room) return { ok: false };
-  if (!room.clients.length) {
-    leaveRoom(tabId, true);
-    return { ok: false, error: 'Heç bir serverə qoşulmaq alınmadı. İnterneti yoxla və yenidən cəhd et.' };
-  }
-  room.ready = true;
-  persist();
-  send(room, { t: 'hello' });
-  room.timer = setInterval(() => {
-    send(room, { t: 'ping' });
-    const now = Date.now();
-    for (const [id, mem] of room.members) {
-      if (now - mem.last > 65000) {
-        room.members.delete(id);
-        toTab(tabId, { type: 'msg', m: { t: 'bye', n: mem.name } });
-        toTab(tabId, { type: 'members', n: memberCount(room) });
-      }
+  if (!invite || !isName(name)) return { ok: false, error: 'Adı və v4 dəvətini yoxla. Dəvətin müddəti bitmiş ola bilər.' };
+  if (starting.has(tabId) || rooms.has(tabId)) return { ok: false, error: 'Bu tabda artıq otaq açıqdır.' };
+  const pending = {};
+  starting.set(tabId, pending);
+  try {
+    const [key, identity] = await Promise.all([deriveKey(invite), senderIdentity(state.identity)]);
+    if (starting.get(tabId) !== pending) return { ok: false };
+    const room = {
+      tabId, code, name, role, identity, myId: identity.id, key, topic: invite.topic, expiresAt: invite.expiresAt,
+      aad: te.encode('v4|' + invite.topic),
+      clients: [], sockets: new Set(), retries: new Set(), members: new Map(),
+      ready: restoring, gotAnswer: false, queue: Promise.resolve(), queued: 0,
+      verifyKeys: new Map(), replay: new Map(state.replay), seq: state.seq || 0, sendBudget: 32, budgetAt: Date.now(),
+      stats: state.stats || { start: Date.now(), watched: 0, msgs: 0, waits: 0, reacts: {} },
+    };
+    rooms.set(tabId, room);
+    room.expiryTimer = setTimeout(() => {
+      if (!current(room)) return;
+      toTab(tabId, { type: 'expired' });
+      leaveRoom(tabId, true);
+    }, room.expiresAt - Date.now());
+    await Promise.all(BROKERS.map((url) => connectBroker(room, url)));
+    if (!live(room)) return { ok: false };
+    if (!room.clients.length && !restoring) {
+      leaveRoom(tabId, true);
+      return { ok: false, error: 'Serverə qoşulmaq alınmadı. Bağlantını yoxla və yenidən cəhd et.' };
     }
-  }, 20000);
-  if (role === 'guest' && !restoring) {
-    setTimeout(() => { if (rooms.get(tabId) === room && !room.gotAnswer) toTab(tabId, { type: 'empty' }); }, 6000);
+    room.ready = true;
+    try { await persist(room); }
+    catch { leaveRoom(tabId, true); return { ok: false, error: 'Otaq vəziyyətini saxlamaq alınmadı.' }; }
+    if (!live(room)) return { ok: false };
+    void send(room, { t: 'hello' });
+    room.timer = setInterval(() => heartbeat(room), 20000);
+    if (role === 'guest' && !restoring) {
+      room.emptyTimer = setTimeout(() => {
+        if (live(room) && !room.gotAnswer) toTab(tabId, { type: 'empty' });
+      }, 6000);
+    }
+    return { ok: true, code, role, name, myId: room.myId, n: memberCount(room) };
+  } finally {
+    if (starting.get(tabId) === pending) starting.delete(tabId);
   }
-  return { ok: true, code, role, name, myId: room.myId, n: memberCount(room), servers: room.clients.length, tried: results.length };
 }
 
 function leaveRoom(tabId, silent) {
+  starting.delete(tabId);
   const room = rooms.get(tabId);
   if (!room) return;
   rooms.delete(tabId);
   clearInterval(room.timer);
   clearTimeout(room.expiryTimer);
-  const done = () => room.clients.forEach((c) => c.end());
-  if (silent) done(); else send(room, { t: 'bye' }).finally(() => setTimeout(done, 300));
-  persist();
+  clearTimeout(room.emptyTimer);
+  for (const timer of room.retries) clearTimeout(timer);
+  const close = () => { for (const socket of room.sockets) socket.end(); };
+  if (silent) close();
+  else room.queue.then(() => publish(room, { t: 'bye' }, true)).catch(() => {}).finally(close);
+  void chrome.storage.session.remove(storageKey(tabId)).catch(() => {});
 }
 
-// SW yenidən başlasa, otaqları bərpa et
-chrome.storage.session.get('rooms').then(({ rooms: list }) => {
-  (list || []).forEach((r) => {
-    chrome.tabs.get(r.tabId).then(() => startRoom(r.tabId, r, true)).catch(() => {});
-  });
+const startup = chrome.storage.session.get(null).then(async (state) => {
+  await Promise.all(Object.entries(state).map(async ([key, data]) => {
+    if (key === 'rooms') return chrome.storage.session.remove(key);
+    if (!key.startsWith('room:')) return;
+    try {
+      await chrome.tabs.get(data.tabId);
+      const result = await startRoom(data.tabId, data, true);
+      if (result.ok) return;
+    } catch {}
+    await chrome.storage.session.remove(key);
+  }));
 }).catch(() => {});
 
-chrome.tabs.onRemoved.addListener((tabId) => leaveRoom(tabId));
+chrome.tabs.onRemoved.addListener((tabId) => { void startup.then(() => leaveRoom(tabId)); });
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (!msg || !sender.tab) return;
+  void startup.then(() => handleMessage(msg, sender, reply));
+  return true;
+});
+
+function handleMessage(msg, sender, reply) {
   const tabId = sender.tab && sender.tab.id;
   if (tabId == null || !msg) return;
 
   // Frame-lər arası poçt
-  if (msg.to === 'top') { chrome.tabs.sendMessage(tabId, msg, { frameId: 0 }).catch(() => {}); return; }
-  if (msg.to === 'frames') { chrome.tabs.sendMessage(tabId, msg).catch(() => {}); return; }
+  if (msg.to === 'top') { chrome.tabs.sendMessage(tabId, msg, { frameId: 0 }).catch(() => {}); reply(); return; }
+  if (msg.to === 'frames') { chrome.tabs.sendMessage(tabId, msg).catch(() => {}); reply(); return; }
 
   // Otaq əmrləri (yalnız üst səhifədən)
   switch (msg.kind) {
@@ -207,14 +299,16 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     }
     case 'room:stat': { // film gecəsi kartı üçün sayğaclar (səhifə yenilənsə də itmir)
       const r = rooms.get(tabId);
-      if (!r) return;
+      if (!r) { reply(); return; }
       if (msg.key.startsWith('r:')) { const e = msg.key.slice(2); r.stats.reacts[e] = (r.stats.reacts[e] || 0) + 1; }
       else if (msg.key in r.stats) r.stats[msg.key] += msg.n || 1;
+      reply();
       return;
     }
     case 'room:send': {
       const room = rooms.get(tabId);
       if (room) send(room, msg.data);
+      reply();
       return;
     }
     case 'room:status': {
@@ -222,8 +316,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       reply(r && r.ready ? { inRoom: true, code: r.code, role: r.role, name: r.name, myId: r.myId, n: memberCount(r) } : { inRoom: false });
       return;
     }
+    default: reply();
   }
-});
+}
 
 chrome.action.onClicked.addListener((tab) => {
   chrome.tabs.sendMessage(tab.id, { to: 'top', kind: 'toggle' }, { frameId: 0 }).catch(() => {});
