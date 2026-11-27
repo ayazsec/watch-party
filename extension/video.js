@@ -14,7 +14,7 @@
     try { chrome.runtime.sendMessage(Object.assign({ to: 'top', kind: 'videoEvent' }, data)).catch(() => {}); } catch (e) {}
   };
   const quiet = (ms = 900) => { suppressUntil = Date.now() + ms; };
-  const inParty = () => document.documentElement.getAttribute('data-biz-party') === '1';
+  let active = false;
 
   function biggestVideo() {
     let best = null, bestArea = 0;
@@ -69,7 +69,7 @@
 
   // Hər 5 saniyədən bir vəziyyət: sinxron düzəlişi və statistika üçün
   setInterval(() => {
-    if (!video || !inParty()) return;
+    if (!video || !active) return;
     send({ action: 'tick', time: video.currentTime, paused: video.paused, dur: video.duration || 0, buf: buffering });
   }, 5000);
 
@@ -79,7 +79,7 @@
     const editable = t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.id === 'birlikde-izle-root');
     let k = null;
     if (e.altKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyC' || e.code === 'KeyR')) k = e.code === 'KeyC' ? 'C' : 'R';
-    else if (e.key === 'Enter' && !e.altKey && !e.ctrlKey && !e.shiftKey && !editable && inParty()) k = 'Enter';
+    else if (e.key === 'Enter' && !e.altKey && !e.ctrlKey && !e.shiftKey && !editable && active) k = 'Enter';
     if (!k) return;
     e.preventDefault(); e.stopPropagation();
     try { chrome.runtime.sendMessage({ to: 'top', kind: 'shortcut', k }).catch(() => {}); } catch (err) {}
@@ -94,9 +94,8 @@
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.to !== 'frames') return;
     if (msg.kind === 'partyState') {
-      // fs-main.js (səhifə dünyası) bu atributa baxıb tam ekranı tutur
-      if (msg.active) document.documentElement.setAttribute('data-biz-party', '1');
-      else { document.documentElement.removeAttribute('data-biz-party'); setRate(1); }
+      active = msg.active === true;
+      if (!active) setRate(1);
       return;
     }
     if (!video) return;

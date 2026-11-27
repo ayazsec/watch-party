@@ -180,7 +180,6 @@
     if (host.parentNode !== parent) parent.appendChild(host);
   }
   document.addEventListener('fullscreenchange', () => {
-    if (FS && !document.fullscreenElement) exitFs();
     mount();
   });
 
@@ -199,90 +198,7 @@
   };
   const status = (t) => { ui.status.textContent = t || ''; };
 
-  // ---------- Tam ekran + yan chat ----------
-  let FS = null; // { target, saved: [[el, oldStyle]], addedControls }
-
-  function setImp(el, props) {
-    FS.saved.push([el, el.getAttribute('style')]);
-    for (const k in props) el.style.setProperty(k, props[k], 'important');
-  }
-
-  let resizeT = null;
-  function fsLayout() {
-    if (!FS) return;
-    FS.target.style.setProperty('width', S.open ? `calc(100vw - ${S.w}px)` : '100vw', 'important');
-    clearTimeout(resizeT);
-    resizeT = setTimeout(() => window.dispatchEvent(new Event('resize')), 60);
-  }
-
-  function enterFs(target) {
-    FS = { target, saved: [], addedControls: false };
-    const de = document.documentElement;
-    if (!document.fullscreenElement) de.requestFullscreen().catch(() => {}); // alınmasa da pəncərəni doldurur
-    for (let n = target; n && n !== de; n = n.parentElement) {
-      const parent = n.parentElement;
-      if (!parent) break;
-      for (const sib of parent.children) {
-        if (sib === n || sib === host || /^(SCRIPT|STYLE|LINK|META)$/.test(sib.tagName)) continue;
-        setImp(sib, { display: 'none' });
-      }
-      if (parent !== de && parent !== document.body) {
-        setImp(parent, { transform: 'none', filter: 'none', perspective: 'none', contain: 'none', 'will-change': 'auto' });
-      }
-    }
-    setImp(de, { background: '#000', overflow: 'hidden' });
-    if (document.body) setImp(document.body, { background: '#000', overflow: 'hidden' });
-    setImp(target, {
-      position: 'fixed', top: '0', left: '0', right: 'auto', bottom: 'auto', height: '100vh',
-      'max-width': 'none', 'max-height': 'none', 'min-width': '0', 'min-height': '0', margin: '0',
-      transform: 'none', 'z-index': '2147483646', background: '#000', border: '0',
-    });
-    if (target.tagName === 'VIDEO' && !target.controls) { target.controls = true; FS.addedControls = true; }
-    mount();
-    setOpen(true);
-    fsLayout();
-  }
-
-  function exitFs() {
-    if (!FS) return;
-    const f = FS; FS = null;
-    for (let i = f.saved.length - 1; i >= 0; i--) {
-      const [el, old] = f.saved[i];
-      if (old == null) el.removeAttribute('style'); else el.setAttribute('style', old);
-    }
-    if (f.addedControls) f.target.controls = false;
-    f.target.removeAttribute('data-biz-fs-target');
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    mount();
-    setTimeout(() => window.dispatchEvent(new Event('resize')), 50);
-  }
-
-  window.addEventListener('message', (e) => {
-    const d = e.data;
-    if (!d || !d.__bizFs || !S.inRoom) return;
-    if (d.__bizFs === 'enter') {
-      try { e.source.postMessage({ __bizFs: 'ack' }, '*'); } catch (err) {}
-      if (FS) return exitFs(); // pleyerin düyməsinə ikinci dəfə basmaq = çıxış
-      let target = null;
-      if (e.source === window) {
-        target = document.querySelector('[data-biz-fs-target]');
-      } else {
-        let w = e.source;
-        try { while (w && w.parent !== window && w.parent !== w) w = w.parent; } catch (err) {}
-        target = Array.from(document.querySelectorAll('iframe, frame')).find((f) => f.contentWindow === w) || null;
-      }
-      if (target) enterFs(target);
-    } else if (d.__bizFs === 'exit') {
-      exitFs();
-    }
-  });
-  window.addEventListener('keydown', (e) => {
-    if (FS && e.key === 'Escape' && !document.fullscreenElement) exitFs();
-  }, true);
-
   function setPartyFlag() {
-    if (S.inRoom) document.documentElement.setAttribute('data-biz-party', '1');
-    else document.documentElement.removeAttribute('data-biz-party');
     toFrames({ kind: 'partyState', active: S.inRoom });
   }
 
@@ -292,14 +208,12 @@
     ui.panel.hidden = !v;
     ui.fab.hidden = v;
     if (v) ui.frbar.hidden = true;
-    fsLayout();
     if (v) { S.unread = 0; ui.badge.hidden = true; mount(); setTimeout(() => (S.inRoom ? ui.msgIn : ui.nameIn).focus(), 50); }
   }
 
   function applyWidth() {
     S.w = Math.round(Math.max(260, Math.min(S.w, window.innerWidth * 0.5)));
     ui.panel.style.width = S.w + 'px';
-    fsLayout();
   }
   // Panelin enini dartıb dəyişmək (iframe-lərin üstündə də işləsin deyə pointer capture)
   ui.grip.addEventListener('pointerdown', (e) => {
@@ -529,7 +443,6 @@
     S.inRoom = false; S.role = null; S.code = null; S.memberCount = 0;
     S.hostUrl = null; S.waitingFor.clear(); S.typing.clear(); S.pausedForWait = false;
     ui.msgs.textContent = ''; ui.place.hidden = true; hideChips(); renderTyping();
-    exitFs();
     showRoom();
     setPartyFlag();
     status(msg || '');
