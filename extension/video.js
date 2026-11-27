@@ -1,150 +1,208 @@
-// Hər frame-də işləyir: səhifədəki əsas videonu tapır, play/pause/seek/yüklənmə hadisələrini göndərir,
-// dostdan gələn əmrləri videoya tətbiq edir, vaxt fərqini hiss etdirmədən düzəldir.
+﻿// Detects a player and applies worker commands in this isolated frame.
 (() => {
-  if (window.__bizVideoLoaded) return;
-  window.__bizVideoLoaded = true;
+  if (globalThis.__bizVideoLoaded) return;
+  globalThis.__bizVideoLoaded = true;
 
   let video = null;
-  let suppressUntil = 0;   // uzaqdan gələn əmri tətbiq edəndə öz hadisələrimizi geri göndərməyək
-  let seekTimer = null;
-  let bufTimer = null, buffering = false;
-  let mismatch = 0;        // dostla "pauza/oynayır" fərqi neçə yoxlamadır davam edir
-
-  const send = (data) => {
-    try { chrome.runtime.sendMessage(Object.assign({ to: 'top', kind: 'videoEvent' }, data)).catch(() => {}); } catch (e) {}
-  };
-  const quiet = (ms = 900) => { suppressUntil = Date.now() + ms; };
   let active = false;
+  let suppressUntil = 0;
+  let seekTimer, bufferTimer, effectTimer;
+  let buffering = false;
+  let mismatch = 0;
+  const effects = new Set();
+  const reactions = ['😂', '😱', '❤️', '🔥', '👏', '😢'];
 
-  function biggestVideo() {
-    let best = null, bestArea = 0;
-    document.querySelectorAll('video').forEach((v) => {
-      const r = v.getBoundingClientRect();
-      const area = r.width * r.height;
-      if (area > bestArea) { best = v; bestArea = area; }
-    });
-    return bestArea > 2000 ? best : null;
+  function send(data) {
+    void chrome.runtime.sendMessage({ to: 'top', kind: 'videoEvent', ...data }).catch(() => {});
   }
 
-  const onPlay = () => { if (Date.now() > suppressUntil) send({ action: 'play', time: video.currentTime }); };
-  const onPause = () => {
-    if (Date.now() > suppressUntil && !video.seeking) send({ action: 'pause', time: video.currentTime });
-  };
-  const onSeeked = () => {
-    if (Date.now() <= suppressUntil) return;
-    clearTimeout(seekTimer);
-    seekTimer = setTimeout(() => send({ action: 'seek', time: video.currentTime, paused: video.paused }), 350);
-  };
-  // Yüklənmə: 1,5 saniyədən qısa donmalara reaksiya vermirik
-  const onWaiting = () => {
-    if (video.paused) return;
-    clearTimeout(bufTimer);
-    bufTimer = setTimeout(() => {
-      if (video && !video.paused && video.readyState < 3 && !buffering) {
-        buffering = true;
-        send({ action: 'buffering', time: video.currentTime });
+  function biggestVideo() {
+    let best = null, bestArea = 2000;
+    for (const candidate of document.querySelectorAll('video')) {
+      const { width, height } = candidate.getBoundingClientRect();
+      const area = width * height;
+      if (area > bestArea && getComputedStyle(candidate).visibility === 'visible') {
+        best = candidate;
+        bestArea = area;
       }
-    }, 1500);
-  };
-  const onReady = () => {
-    clearTimeout(bufTimer);
-    if (buffering) { buffering = false; send({ action: 'ready', time: video.currentTime }); }
+    }
+    return best;
+  }
+
+  const quiet = (ms = 900) => { suppressUntil = Date.now() + ms; };
+  const userEvent = () => active && Date.now() > suppressUntil;
+  const events = {
+    play: () => { if (userEvent()) send({ action: 'play', time: video.currentTime }); },
+    pause: () => { if (userEvent() && !video.seeking && !buffering) send({ action: 'pause', time: video.currentTime }); },
+    seeked: () => {
+      if (!userEvent()) return;
+      clearTimeout(seekTimer);
+      seekTimer = setTimeout(() => {
+        if (userEvent() && video) send({ action: 'seek', time: video.currentTime, paused: video.paused });
+      }, 350);
+    },
+    waiting: () => {
+      if (!active || video.paused) return;
+      clearTimeout(bufferTimer);
+      bufferTimer = setTimeout(() => {
+        if (active && video && !video.paused && video.readyState < 3 && !buffering) {
+          buffering = true;
+          send({ action: 'buffering', time: video.currentTime });
+        }
+      }, 1500);
+    },
+    canplay: ready,
+    playing: ready,
   };
 
-  const EVENTS = { play: onPlay, pause: onPause, seeked: onSeeked, waiting: onWaiting, playing: onReady, canplay: onReady };
-  function attach(v) {
-    if (video === v) return;
-    if (video) for (const k in EVENTS) video.removeEventListener(k, EVENTS[k]);
-    video = v;
+  function ready() {
+    clearTimeout(bufferTimer);
+    if (!buffering) return;
+    buffering = false;
+    if (active) send({ action: 'ready', time: video.currentTime });
+  }
+
+  function attach(next) {
+    if (video === next) return;
+    clearTimeout(seekTimer);
+    if (video) {
+      ready();
+      setRate(1);
+      for (const [name, handler] of Object.entries(events)) video.removeEventListener(name, handler);
+    }
+    video = next;
     if (!video) return;
-    for (const k in EVENTS) video.addEventListener(k, EVENTS[k]);
+    for (const [name, handler] of Object.entries(events)) video.addEventListener(name, handler);
     send({ action: 'found' });
   }
 
-  // Sonradan yüklənən iframe otaq vəziyyətini soruşur
-  try { chrome.runtime.sendMessage({ to: 'top', kind: 'getState' }).catch(() => {}); } catch (e) {}
-
-  setInterval(() => attach(biggestVideo()), 1500);
-  attach(biggestVideo());
-
-  // Hər 5 saniyədən bir vəziyyət: sinxron düzəlişi və statistika üçün
-  setInterval(() => {
-    if (!video || !active) return;
-    send({ action: 'tick', time: video.currentTime, paused: video.paused, dur: video.duration || 0, buf: buffering });
-  }, 5000);
-
-  // Qısayollar: fokus pleyerin (iframe) içində olsa da işləsin
   window.addEventListener('keydown', (e) => {
-    const t = e.target;
-    const editable = t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.id === 'birlikde-izle-root');
-    let k = null;
-    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyC' || e.code === 'KeyR')) k = e.code === 'KeyC' ? 'C' : 'R';
-    else if (e.key === 'Enter' && !e.altKey && !e.ctrlKey && !e.shiftKey && !editable && active) k = 'Enter';
-    if (!k) return;
-    e.preventDefault(); e.stopPropagation();
-    try { chrome.runtime.sendMessage({ to: 'top', kind: 'shortcut', k }).catch(() => {}); } catch (err) {}
-  }, true);
+    const target = e.target;
+    const editable = target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(target?.tagName);
+    if (!active || !e.isTrusted || e.repeat || e.key !== 'Enter' || editable ||
+        e.altKey || e.ctrlKey || e.shiftKey || e.metaKey || e.defaultPrevented) return;
+    void chrome.runtime.sendMessage({ to: 'top', kind: 'shortcut', k: 'Enter' }).catch(() => {});
+  });
 
-  function setRate(r) { if (video && Math.abs(video.playbackRate - r) > 0.001) video.playbackRate = r; }
-  function playSafe() {
-    const p = video.play();
-    if (p && p.catch) p.catch(() => send({ action: 'blocked' }));
+  function clearEffects() {
+    clearInterval(effectTimer);
+    for (const node of effects) node.remove();
+    effects.clear();
   }
 
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (!msg || msg.to !== 'frames') return;
+  function displayEffect(text, move, duration) {
+    if (!active || !video || effects.size >= 8) return;
+    const fullscreen = document.fullscreenElement;
+    if (fullscreen?.tagName === 'VIDEO' || fullscreen?.tagName === 'IFRAME') return;
+    const node = document.createElement('div');
+    node.textContent = text;
+    Object.assign(node.style, {
+      position: 'fixed', zIndex: '2147483647', pointerEvents: 'none',
+      left: move ? (15 + Math.random() * 65) + '%' : '50%',
+      top: move ? '75%' : '45%', transform: 'translate(-50%, -50%)',
+      color: '#fff', font: move ? '48px system-ui' : '800 112px system-ui',
+      textShadow: '0 3px 16px #000, 0 0 30px #b91327',
+    });
+    (fullscreen || document.documentElement).append(node);
+    effects.add(node);
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      node.animate([
+        { opacity: 0, transform: 'translate(-50%, -30%) scale(.75)' },
+        { opacity: 1, offset: .15 },
+        { opacity: 0, transform: move ? 'translate(-50%, -32vh)' : 'translate(-50%, -50%) scale(1.08)' },
+      ], { duration, easing: 'ease-out' });
+    }
+    setTimeout(() => { effects.delete(node); node.remove(); }, duration);
+  }
+
+  function displayCountdown() {
+    clearInterval(effectTimer);
+    const steps = ['3', '2', '1', '▶'];
+    displayEffect(steps.shift(), false, 950);
+    effectTimer = setInterval(() => {
+      displayEffect(steps.shift(), false, 950);
+      if (!steps.length) clearInterval(effectTimer);
+    }, 1000);
+  }
+
+  function setRate(rate) {
+    if (video && Math.abs(video.playbackRate - rate) > .001) video.playbackRate = rate;
+  }
+
+  function seek(time, tolerance) {
+    if (!Number.isFinite(time)) return;
+    const target = Math.max(0, Math.min(time, Number.isFinite(video.duration) ? video.duration : Infinity));
+    if (Math.abs(video.currentTime - target) > tolerance) video.currentTime = target;
+  }
+
+  function playSafe() {
+    const target = video;
+    void target.play()?.catch(() => { if (active && video === target) send({ action: 'blocked' }); });
+  }
+
+  function drift(msg) {
+    if (video.seeking || video.readyState < 3 || buffering || Date.now() < suppressUntil) return;
+    const time = msg.target + (msg.hostPaused ? 0 : Math.max(0, Date.now() - msg.at) / 1000);
+    if (msg.hostPaused !== video.paused) {
+      if (++mismatch < 2) return;
+      mismatch = 0;
+      quiet(1500);
+      setRate(1);
+      seek(time, 1.2);
+      if (msg.hostPaused) video.pause(); else playSafe();
+      return;
+    }
+    mismatch = 0;
+    const diff = time - video.currentTime;
+    const gap = Math.abs(diff);
+    if (video.paused) { if (gap > 1.5) { quiet(); seek(time, 1.5); } return; }
+    if (gap > 3) { quiet(); setRate(1); seek(time, 3); }
+    else if (gap > 1) setRate(diff > 0 ? 1.08 : .92);
+    else if (gap > .3) setRate(diff > 0 ? 1.05 : .95);
+    else setRate(1);
+  }
+
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (sender.id !== chrome.runtime.id || sender.tab || msg?.to !== 'frames') return;
     if (msg.kind === 'partyState') {
       active = msg.active === true;
-      if (!active) setRate(1);
+      if (!active) { setRate(1); clearEffects(); ready(); }
       return;
     }
-    if (!video) return;
-    if (msg.kind === 'whoHasVideo') { send({ action: 'found' }); return; }
-
-    if (msg.kind === 'report') {
-      send({ action: 'sync', time: video.currentTime, paused: video.paused });
+    if (msg.kind === 'whoHasVideo') {
+      const next = biggestVideo();
+      if (next === video && video) send({ action: 'found' });
+      else attach(next);
       return;
     }
-
-    if (msg.kind === 'cdPrep') { // 3-2-1: əvvəl dayan, vaxtı bildir
-      quiet(); if (!video.paused) video.pause(); setRate(1);
+    if (!video || !active) return;
+    if (msg.kind === 'effect') {
+      if (msg.effect === 'countdown') displayCountdown();
+      if (msg.effect === 'reaction' && reactions.includes(msg.emoji)) displayEffect(msg.emoji, true, 2200);
+      return;
+    }
+    if (msg.kind === 'cdPrep') {
+      quiet();
+      if (!video.paused) video.pause();
+      setRate(1);
       send({ action: 'cdTime', time: video.currentTime });
       return;
     }
-
-    if (msg.kind === 'drift') { // Hiss etdirmədən sinxron
-      if (video.seeking || video.readyState < 3 || buffering || Date.now() < suppressUntil) return;
-      const target = msg.hostPaused ? msg.target : msg.target + (Date.now() - msg.at) / 1000;
-      if (msg.hostPaused !== video.paused) {
-        if (++mismatch < 2) return;  // bir yoxlamalıq fərq təsadüf ola bilər
-        mismatch = 0; quiet(1500); setRate(1);
-        if (Math.abs(video.currentTime - target) > 1.2) video.currentTime = target;
-        if (msg.hostPaused) video.pause(); else playSafe();
-        return;
-      }
-      mismatch = 0;
-      const diff = target - video.currentTime; // + = geri qalırıq
-      const ad = Math.abs(diff);
-      if (video.paused) { if (ad > 1.5) { quiet(); video.currentTime = target; } return; }
-      if (ad > 3) { quiet(); setRate(1); video.currentTime = target; }
-      else if (ad > 1) setRate(diff > 0 ? 1.08 : 0.92);
-      else if (ad > 0.3) setRate(diff > 0 ? 1.05 : 0.95);
-      else setRate(1);
-      return;
-    }
-
+    if (msg.kind === 'drift') { drift(msg); return; }
     if (msg.kind !== 'apply') return;
-
     quiet();
     setRate(1);
-    const t = typeof msg.time === 'number' ? msg.time : null;
-    if (t !== null && Math.abs(video.currentTime - t) > 1.2) video.currentTime = t;
-
-    const wantPaused = msg.action === 'pause' ? true
-      : msg.action === 'play' ? false
-      : typeof msg.paused === 'boolean' ? msg.paused : null;
-
-    if (wantPaused === true && !video.paused) video.pause();
-    if (wantPaused === false && video.paused) playSafe();
+    seek(msg.time, msg.action === 'seek' ? .05 : 1.2);
+    const paused = msg.action === 'pause' || (msg.action === 'seek' && msg.paused === true);
+    const playing = msg.action === 'play' || (msg.action === 'seek' && msg.paused === false);
+    if (paused && !video.paused) video.pause();
+    if (playing && video.paused) playSafe();
   });
+
+  void chrome.runtime.sendMessage({ to: 'top', kind: 'getState' }).catch(() => {});
+  attach(biggestVideo());
+  setInterval(() => attach(biggestVideo()), 1500);
+  setInterval(() => {
+    if (video && active) send({ action: 'tick', time: video.currentTime, paused: video.paused, dur: video.duration });
+  }, 5000);
 })();

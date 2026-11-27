@@ -1,0 +1,85 @@
+﻿:root {
+  color-scheme: dark;
+  --surface: #181719;
+  --inset: #211f22;
+  --line: #39343a;
+  --text: #f5f0f3;
+  --muted: #c3b8bf;
+  --red: #b91327;
+  --pink: #ff9ca8;
+  --focus: #ffd185;
+  font: 14px/1.45 system-ui, sans-serif;
+  background: var(--surface);
+  color: var(--text);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100dvh; height: 100dvh; display: flex; flex-direction: column; }
+h1, p { margin: 0; }
+.masthead {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+  gap: 4px 12px; padding: 14px 16px; border-block-end: 1px solid var(--line);
+}
+h1 { font-size: 19px; letter-spacing: -.02em; }
+h1 span { color: var(--pink); }
+#members, .hint { color: var(--muted); font-size: 12px; }
+#status { color: var(--focus); font-size: 13px; padding: 8px 16px; overflow-wrap: anywhere; }
+#status:empty { display: none; }
+#lobby { padding: 16px; overflow: auto; }
+#room-form { display: grid; gap: 8px; }
+label { font-weight: 600; }
+input, textarea, button {
+  border: 1px solid var(--line); border-radius: 7px; font: inherit;
+  color: var(--text); background: var(--inset); min-height: 44px;
+}
+input, textarea { width: 100%; min-width: 0; padding: 8px 10px; }
+input::placeholder { color: var(--muted); }
+button { padding: 7px 10px; font-weight: 650; cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--pink); }
+button:disabled { opacity: .58; cursor: default; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+button.primary { background: var(--red); border-color: #e45768; }
+.separator { border-block-end: 1px solid var(--line); margin-block: 6px; }
+.row { display: flex; gap: 6px; }
+#room { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.tools { display: grid; gap: 8px; padding: 10px 12px; border-block-end: 1px solid var(--line); }
+.actions { flex-wrap: wrap; }
+.actions .primary { flex: 1; }
+.share {
+  background: var(--inset); border: 1px solid var(--line); border-radius: 8px;
+  padding: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+}
+.share span { padding-inline: 4px; flex: 1 1 100px; overflow-wrap: anywhere; }
+#messages { flex: 1; min-height: 100px; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.chat-line {
+  align-self: flex-start; background: #2e282e; border-radius: 8px; max-width: 90%;
+  padding: 6px 9px; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.chat-line.me { align-self: flex-end; background: #6e1627; }
+.sender { display: block; color: #ffc6ce; font-size: 12px; font-weight: 700; }
+.system { text-align: center; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.stamp { display: block; text-align: end; color: var(--muted); font-size: 12px; margin-block-start: 2px; }
+.time-link {
+  padding: 0 1px; border: 0; min-height: 0; background: transparent;
+  color: #c2ddff; text-decoration: underline; font-weight: 700;
+}
+#typing { color: var(--muted); min-height: 18px; padding-inline: 12px; font-size: 12px; }
+#reactions, #chips { display: flex; flex-wrap: wrap; gap: 4px; padding-inline: 12px; }
+#reactions { justify-content: space-between; border-block-start: 1px solid var(--line); padding-block: 4px; }
+#reactions button { background: transparent; border-color: transparent; flex: 1 1 32px; padding-inline: 5px; font-size: 19px; }
+#chips { padding-block: 4px; }
+#chat { padding: 4px 12px 6px; }
+.keys { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; padding: 0 12px 8px; }
+#card { padding: 12px; border: 1px solid var(--line); border-radius: 8px; margin-block-end: 16px; background: var(--inset); }
+#card h2 { font-size: 16px; margin-block: 0 8px; }
+#card dl { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; }
+#card dd { margin: 0; text-align: end; }
+#effects { position: fixed; inset: 0; pointer-events: none; display: grid; place-items: center; }
+.effect {
+  color: white; font-size: clamp(42px, 22vw, 100px); font-weight: 800;
+  text-shadow: 0 2px 18px #000, 0 3px 26px #94172b;
+}
+@media (max-height: 550px) {
+  #room { overflow-y: auto; }
+  #messages { flex-basis: 160px; }
+}

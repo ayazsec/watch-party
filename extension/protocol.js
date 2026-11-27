@@ -20,7 +20,7 @@ function validData(d) {
   if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
   const empty = () => Object.keys(d).length === 1;
   switch (d.t) {
-    case 'hello': case 'here': case 'bye': case 'ping': case 'typing': case 'wq':
+    case 'hello': case 'here': case 'bye': case 'ping': case 'typing':
       return empty();
     case 'chat': return Object.keys(d).length === 2 && textWithin(d.text, 500);
     case 'react': return Object.keys(d).length === 2 && REACTIONS.includes(d.e);
@@ -32,9 +32,7 @@ function validData(d) {
         VIDEO_ACTIONS.includes(d.action) && playTime(d.time) && (d.paused == null || isBool(d.paused));
     case 'lat': return Object.keys(d).length === 2 && latencyId(d.id);
     case 'latr': return Object.keys(d).length === 3 && latencyId(d.id) && !!decode64(d.for, 65);
-    case 'where':
-      return Object.keys(d).length === 4 && textWithin(d.url, 2048) && typeof d.title === 'string' &&
-        d.title.length <= 80 && isBool(d.host);
+    case 'where': return Object.keys(d).length === 2 && !!safeDestination(d.url);
     default: return false;
   }
 }

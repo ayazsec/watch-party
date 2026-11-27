@@ -1,0 +1,62 @@
+﻿<!doctype html>
+<html lang="az">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Birlikdə İzlə</title>
+  <link rel="stylesheet" href="panel.css">
+  <script defer src="panel.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <h1>Birlikdə <span>İzlə</span></h1>
+    <span id="members" hidden></span>
+  </header>
+  <p id="status" role="status" aria-live="polite">Aktiv tab yoxlanılır…</p>
+
+  <section id="lobby" aria-label="Otağa giriş" hidden>
+    <div id="card" hidden></div>
+    <form id="room-form">
+      <label for="name">Adın</label>
+      <input id="name" maxlength="20" placeholder="məs. Ayaz" autocomplete="off">
+      <button type="button" id="create" class="primary">Otaq yarat</button>
+      <div class="separator"></div>
+      <label for="invite">Dəvət</label>
+      <div class="row">
+        <input id="invite" maxlength="200" placeholder="V4 dəvətini yapışdır" spellcheck="false" autocomplete="off" autocapitalize="off">
+        <button type="submit" id="join">Qoşul</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="room" aria-label="İzləmə otağı" hidden>
+    <div class="tools">
+      <div class="row actions">
+        <button id="copy" class="primary">Dəvəti kopyala</button>
+        <button id="countdown" aria-label="3-2-1 geri sayımı">3-2-1</button>
+        <button id="leave">Çıx</button>
+      </div>
+      <textarea id="copy-fallback" aria-label="Kopyalamaq üçün dəvət" rows="3" readonly hidden></textarea>
+      <p class="hint" id="video-status"></p>
+      <div id="share" class="share" hidden>
+        <span id="share-origin"></span>
+        <button id="share-button">Səhifəni paylaş</button>
+      </div>
+      <div id="destination" class="share" hidden>
+        <span id="destination-url"></span>
+        <button id="go">Ora keç</button>
+      </div>
+    </div>
+    <div id="messages" role="log" aria-label="Otaq mesajları" tabindex="0"></div>
+    <div id="typing" role="status"></div>
+    <div id="chips" aria-label="Pauza səbəbləri" hidden></div>
+    <div id="reactions" aria-label="Reaksiyalar"></div>
+    <form id="chat" class="row">
+      <input id="chat-input" maxlength="500" aria-label="Mesaj" placeholder="Mesaj yaz…" autocomplete="off">
+      <button class="primary" type="submit">Göndər</button>
+    </form>
+    <p class="hint keys">Alt+C · Çat <span>Alt+R · Reaksiyalar</span></p>
+  </section>
+  <div id="effects" aria-hidden="true"></div>
+</body>
+</html>

@@ -1,5 +1,5 @@
 // Otaq trafiki və video frame-ləri üçün service worker.
-importScripts('mqtt-lite.js', 'protocol.js');
+importScripts('mqtt-lite.js', 'protocol.js', 'room-control.js', 'panel-router.js');
 
 const BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -11,6 +11,8 @@ const td = new TextDecoder('utf-8', { fatal: true });
 const ROOM_TTL = 12 * 60 * 60 * 1000;
 const CLOCK_MARGIN = 2 * 60 * 1000;
 const rooms = new Map(); // tabId -> room
+const videoTabs = new Set();
+void chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
 
 const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('');
 const b64 = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -61,8 +63,10 @@ async function open(room, u8) {
   } catch (e) { return null; }
 }
 
-function toTab(tabId, ev) {
-  chrome.tabs.sendMessage(tabId, { to: 'top', kind: 'room:event', ev }, { frameId: 0 }).catch(() => {});
+function toTab(tabId, event) {
+  const room = rooms.get(tabId);
+  if (event.type === 'expired') panelEvent(tabId, event);
+  else if (room) receiveRoomEvent(room, event);
 }
 const memberCount = (room) => room.members.size + 1;
 const storageKey = (tabId) => 'room:' + tabId;
@@ -74,6 +78,7 @@ function persist(room) {
   return chrome.storage.session.set({ [storageKey(room.tabId)]: {
     tabId: room.tabId, code: room.code, name: room.name, role: room.role,
     identity: room.identity.saved, seq: room.seq, replay: [...room.replay], stats: room.stats,
+    control: { history: room.control.history, destination: room.control.destination },
   } });
 }
 
@@ -129,7 +134,8 @@ async function onIncoming(room, payload) {
     if (!known || seq < known.seq) return;
     room.members.delete(m.from);
     toTab(room.tabId, { type: 'members', n: memberCount(room) });
-    toTab(room.tabId, { type: 'msg', m: message });
+    toTab(room.tabId, { type: 'msg', m: { ...message, seq } });
+    await persist(room);
     return;
   }
   if (!known && seq < next.high) return;
@@ -138,7 +144,8 @@ async function onIncoming(room, payload) {
   if (m.t === 'hello') void send(room, { t: 'here' });
   room.gotAnswer = true;
   if (m.t === 'ping' || (m.t === 'here' && known)) return;
-  toTab(room.tabId, { type: 'msg', m: message });
+  toTab(room.tabId, { type: 'msg', m: { ...message, seq } });
+  if (['chat', 'where', 'video', 'cd', 'buf', 'react'].includes(m.t)) await persist(room);
 }
 
 async function connectBroker(room, url) {
@@ -181,6 +188,7 @@ async function connectBroker(room, url) {
 function heartbeat(room) {
   if (!live(room)) return;
   void send(room, { t: 'ping' });
+  measureLatency(room);
   const now = Date.now();
   for (const [id, member] of room.members) {
     if (now - member.last <= 65000) continue;
@@ -208,6 +216,7 @@ async function startRoom(tabId, state, restoring = false) {
       clients: [], sockets: new Set(), retries: new Set(), members: new Map(),
       ready: restoring, gotAnswer: false, queue: Promise.resolve(), queued: 0,
       verifyKeys: new Map(), replay: new Map(state.replay), seq: state.seq || 0, sendBudget: 32, budgetAt: Date.now(),
+      control: roomControl(state.control),
       stats: state.stats || { start: Date.now(), watched: 0, msgs: 0, waits: 0, reacts: {} },
     };
     rooms.set(tabId, room);
@@ -223,6 +232,9 @@ async function startRoom(tabId, state, restoring = false) {
       return { ok: false, error: 'Serverə qoşulmaq alınmadı. Bağlantını yoxla və yenidən cəhd et.' };
     }
     room.ready = true;
+    if (!restoring) logLine(room, 'system', role === 'host' ? 'Otaq hazırdır. Dəvəti dostuna göndər.' : 'Otağa qoşuldun.');
+    player(tabId, { kind: 'partyState', active: true });
+    player(tabId, { kind: 'whoHasVideo' });
     try { await persist(room); }
     catch { leaveRoom(tabId, true); return { ok: false, error: 'Otaq vəziyyətini saxlamaq alınmadı.' }; }
     if (!live(room)) return { ok: false };
@@ -244,6 +256,8 @@ function leaveRoom(tabId, silent) {
   const room = rooms.get(tabId);
   if (!room) return;
   rooms.delete(tabId);
+  cancelCountdown(room);
+  player(tabId, { kind: 'partyState', active: false });
   clearInterval(room.timer);
   clearTimeout(room.expiryTimer);
   clearTimeout(room.emptyTimer);
@@ -267,59 +281,42 @@ const startup = chrome.storage.session.get(null).then(async (state) => {
   }));
 }).catch(() => {});
 
-chrome.tabs.onRemoved.addListener((tabId) => { void startup.then(() => leaveRoom(tabId)); });
-
-chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-  if (!msg || !sender.tab) return;
-  void startup.then(() => handleMessage(msg, sender, reply));
-  return true;
+chrome.tabs.onRemoved.addListener((tabId) => {
+  videoTabs.delete(tabId);
+  shortcuts.delete(tabId);
+  if (starting.has(tabId)) leaveRoom(tabId);
+  else void startup.then(() => leaveRoom(tabId));
 });
 
-function handleMessage(msg, sender, reply) {
-  const tabId = sender.tab && sender.tab.id;
-  if (tabId == null || !msg) return;
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.status === 'loading' && videoTabs.delete(tabId)) panelEvent(tabId, { type: 'video', hasVideo: false });
+});
 
-  // Frame-lər arası poçt
-  if (msg.to === 'top') { chrome.tabs.sendMessage(tabId, msg, { frameId: 0 }).catch(() => {}); reply(); return; }
-  if (msg.to === 'frames') { chrome.tabs.sendMessage(tabId, msg).catch(() => {}); reply(); return; }
-
-  // Otaq əmrləri (yalnız üst səhifədən)
-  switch (msg.kind) {
-    case 'room:create':
-      startRoom(tabId, { code: newCode(), name: msg.name, role: 'host' }).then(reply, () => reply({ ok: false }));
-      return true;
-    case 'room:join':
-      startRoom(tabId, { code: msg.code, name: msg.name, role: 'guest' }).then(reply, () => reply({ ok: false }));
-      return true;
-    case 'room:leave': {
-      const r = rooms.get(tabId);
-      const stats = r ? Object.assign({}, r.stats, { end: Date.now() }) : null;
-      leaveRoom(tabId); reply({ ok: true, stats });
-      return;
-    }
-    case 'room:stat': { // film gecəsi kartı üçün sayğaclar (səhifə yenilənsə də itmir)
-      const r = rooms.get(tabId);
-      if (!r) { reply(); return; }
-      if (msg.key.startsWith('r:')) { const e = msg.key.slice(2); r.stats.reacts[e] = (r.stats.reacts[e] || 0) + 1; }
-      else if (msg.key in r.stats) r.stats[msg.key] += msg.n || 1;
-      reply();
-      return;
-    }
-    case 'room:send': {
-      const room = rooms.get(tabId);
-      if (room) send(room, msg.data);
-      reply();
-      return;
-    }
-    case 'room:status': {
-      const r = rooms.get(tabId);
-      reply(r && r.ready ? { inRoom: true, code: r.code, role: r.role, name: r.name, myId: r.myId, n: memberCount(r) } : { inRoom: false });
-      return;
-    }
-    default: reply();
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  const tab = sender.tab;
+  if (sender.id !== chrome.runtime.id || !Number.isInteger(tab?.id) || msg?.to !== 'top') return;
+  if (msg.kind === 'shortcut' && msg.k === 'Enter' && rooms.get(tab.id)?.ready) {
+    openPartyPanel(tab, 'chat');
+    return;
   }
-}
-
-chrome.action.onClicked.addListener((tab) => {
-  chrome.tabs.sendMessage(tab.id, { to: 'top', kind: 'toggle' }, { frameId: 0 }).catch(() => {});
+  void startup.then(() => {
+    const room = rooms.get(tab.id);
+    if (msg.kind === 'getState') {
+      void chrome.tabs.sendMessage(tab.id, { to: 'frames', kind: 'partyState', active: !!room?.ready },
+        { frameId: sender.frameId }).catch(() => {});
+      return;
+    }
+    if (msg.kind !== 'videoEvent') return;
+    if (msg.action === 'found') {
+      if (!videoTabs.has(tab.id)) {
+        videoTabs.add(tab.id);
+        panelEvent(tab.id, { type: 'video', hasVideo: true });
+      }
+      if (room?.ready) player(tab.id, { kind: 'partyState', active: true });
+      return;
+    }
+    if (room?.ready && live(room)) playerEvent(room, msg);
+  }).catch(() => {});
 });
+
+chrome.action.onClicked.addListener((tab) => openPartyPanel(tab));

@@ -4,13 +4,15 @@
   "version": "3.0.0",
   "description": "Dostunla istənilən saytda videonu eyni anda izlə: otaq kodu + yan chat.",
   "permissions": [
-    "storage"
+    "storage",
+    "sidePanel",
+    "activeTab"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "Birlikdə İzlə (paneli aç/bağla)"
+    "default_title": "Birlikdə İzlə"
   },
   "minimum_chrome_version": "116",
   "content_scripts": [
@@ -24,16 +26,23 @@
       "all_frames": true,
       "match_about_blank": true,
       "run_at": "document_idle"
-    },
-    {
-      "matches": [
-        "<all_urls>"
-      ],
-      "js": [
-        "party.js"
-      ],
-      "all_frames": false,
-      "run_at": "document_idle"
     }
-  ]
+  ],
+  "side_panel": {
+    "default_path": "panel.html"
+  },
+  "commands": {
+    "chat": {
+      "suggested_key": {
+        "default": "Alt+C"
+      },
+      "description": "Çatı aç və yazı sahəsinə keç"
+    },
+    "reactions": {
+      "suggested_key": {
+        "default": "Alt+R"
+      },
+      "description": "Reaksiyaları aç"
+    }
+  }
 }
