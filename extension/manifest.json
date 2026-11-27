@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Birlikdə İzlə",
-  "version": "3.0.0",
-  "description": "Dostunla istənilən saytda videonu eyni anda izlə: otaq kodu + yan chat.",
+  "version": "4.0.0",
+  "description": "Uyğun saytlarda videonu dostlarınla sinxron izlə və şifrəli otaqda yazış.",
   "permissions": [
     "storage",
     "sidePanel",
