@@ -1,7 +1,4 @@
-// Birlikdə İzlə — fon prosesi.
-// 1) Tabın frame-ləri arasında poçtalyon (video iframe ↔ üst səhifə).
-// 2) Otaq bağlantısı: pulsuz ictimai MQTT serverləri (WebSocket, 443/8084 portları) üzərindən,
-//    mesajlar otaq kodundan çıxan açarla AES-GCM ilə şifrələnir. Port açmaq, TURN, P2P lazım deyil.
+// Otaq trafiki və video frame-ləri üçün service worker.
 importScripts('mqtt-lite.js');
 
 const BROKERS = [
@@ -9,23 +6,39 @@ const BROKERS = [
   'wss://broker.hivemq.com:8884/mqtt',
   'wss://test.mosquitto.org:8081',
 ];
-const ALPH = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const te = new TextEncoder();
 const td = new TextDecoder();
 const rooms = new Map(); // tabId -> room
 
 const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('');
-const newCode = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => ALPH[b % ALPH.length]).join('');
+const b64 = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
-async function sha(s) { return new Uint8Array(await crypto.subtle.digest('SHA-256', te.encode(s))); }
-async function deriveKey(code) {
-  const raw = await sha('birlikde-izle-v2|key|' + code);
-  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+function decode64(value, length) {
+  if (typeof value !== 'string' || value.length !== Math.ceil(length * 4 / 3) || !/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  const bytes = Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  return bytes.length === length && b64(bytes) === value ? bytes : null;
 }
-async function topicFor(code) {
-  const h = await sha('birlikde-izle-v2|topic|' + code);
-  return 'birlikde-izle/v2/' + Array.from(h.slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('');
+
+function parseInvite(code) {
+  if (typeof code !== 'string' || code.length !== 69) return null;
+  const [version, id, secret] = code.split('.');
+  if (version !== 'v4') return null;
+  const roomId = decode64(id, 16);
+  const inviteSecret = decode64(secret, 32);
+  return roomId && inviteSecret ? { roomId, inviteSecret, topic: 'birlikde-izle/v4/' + id } : null;
 }
+
+function newCode() {
+  return ['v4', b64(crypto.getRandomValues(new Uint8Array(16))), b64(crypto.getRandomValues(new Uint8Array(32)))].join('.');
+}
+
+async function deriveKey({ roomId, inviteSecret }) {
+  const key = await crypto.subtle.importKey('raw', inviteSecret, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({
+    name: 'HKDF', hash: 'SHA-256', salt: roomId, info: te.encode('birlikde-izle/v4/aes-gcm'),
+  }, key, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
 async function seal(room, obj) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, room.key, te.encode(JSON.stringify(obj))));
@@ -98,10 +111,12 @@ async function connectBroker(room, url) {
 }
 
 async function startRoom(tabId, { code, name, role, myId }, restoring) {
+  const invite = parseInvite(code);
+  if (!invite) return { ok: false, error: 'Etibarlı v4 dəvətini yapışdır.' };
   leaveRoom(tabId, true);
   const room = {
     tabId, code, name, role, myId: myId || rnd(6), willMid: rnd(8),
-    key: await deriveKey(code), topic: await topicFor(code),
+    key: await deriveKey(invite), topic: invite.topic,
     clients: [], members: new Map(), seen: new Set(), ready: false, gotAnswer: false,
     stats: { start: Date.now(), watched: 0, msgs: 0, waits: 0, reacts: {} },
   };
@@ -162,10 +177,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   // Otaq əmrləri (yalnız üst səhifədən)
   switch (msg.kind) {
     case 'room:create':
-      startRoom(tabId, { code: newCode(), name: msg.name, role: 'host' }).then(reply);
+      startRoom(tabId, { code: newCode(), name: msg.name, role: 'host' }).then(reply, () => reply({ ok: false }));
       return true;
     case 'room:join':
-      startRoom(tabId, { code: msg.code, name: msg.name, role: 'guest' }).then(reply);
+      startRoom(tabId, { code: msg.code, name: msg.name, role: 'guest' }).then(reply, () => reply({ ok: false }));
       return true;
     case 'room:leave': {
       const r = rooms.get(tabId);

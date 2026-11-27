@@ -57,7 +57,6 @@
     button.ghost { background: #2a2a2a; color: #ddd; } button.ghost:hover { background: #333; }
     .or { text-align: center; color: #666; font-size: 12px; margin: 4px 0; }
     .row { display: flex; gap: 8px; }
-    .codeIn { text-transform: uppercase; letter-spacing: 3px; font-weight: 700; }
     .status { font-size: 12px; color: #f5a623; min-height: 16px; }
     .hint { font-size: 12px; color: #777; line-height: 1.5; }
     .room { display: flex; flex-direction: column; flex: 1; min-height: 0; }
@@ -136,19 +135,17 @@
       <label>Adın</label>
       <input class="nameIn" maxlength="20" placeholder="məs. Ayaz">
       <button class="btn create">Otaq yarat</button>
-      <div class="or">— və ya dostunun kodu ilə —</div>
+      <div class="or">— və ya dostunun dəvəti ilə —</div>
       <div class="row">
-        <input class="codeIn" maxlength="6" placeholder="KOD">
+        <input class="codeIn" maxlength="69" placeholder="v4 dəvəti" spellcheck="false" autocomplete="off">
         <button class="btn ghost join">Qoşul</button>
       </div>
       <div class="status"></div>
-      <div class="hint">İkiniz də eyni saytda eyni videonu açın. Biri otaq yaradır, dəvət linkini dostuna göndərir — vəssalam.</div>
+      <div class="hint">İkiniz də eyni saytda eyni videonu açın. Biri otaq yaradır, dəvəti dostuna göndərir — vəssalam.</div>
     </section>
     <section class="room" hidden>
       <div class="roominfo">
-        <div class="code"><span style="color:#999;font-size:12px">Kod:</span><b class="codeTxt"></b>
-          <button class="btn ghost small copy">Kopyala</button></div>
-        <button class="btn invite">🔗 Dəvət linkini kopyala</button>
+        <button class="btn invite">Dəvəti kopyala</button>
         <div class="meta"><span class="members"></span>
           <button class="btn ghost small cdBtn" title="Hər iki tərəfdə 3-2-1 geri sayım, sonra film başlayır">⏱ 3-2-1</button>
           <button class="btn ghost small leave">Çıx</button></div>
@@ -168,7 +165,7 @@
   const $ = (s) => root.querySelector(s);
   const ui = {
     fab: $('.fab'), badge: $('.badge'), panel: $('.panel'), lobby: $('.lobby'), room: $('.room'),
-    nameIn: $('.nameIn'), codeIn: $('.codeIn'), status: $('.status'), codeTxt: $('.codeTxt'),
+    nameIn: $('.nameIn'), codeIn: $('.codeIn'), status: $('.status'),
     members: $('.members'), msgs: $('.msgs'), msgIn: $('.msgIn'), videoHint: $('.videoHint'),
     fx: $('.fx'), toasts: $('.toasts'), frbar: $('.frbar'), typing: $('.typing'), chips: $('.chips'),
     place: $('.place'), card: $('.card'), grip: $('.grip'),
@@ -324,7 +321,7 @@
   function showRoom() {
     ui.lobby.hidden = S.inRoom;
     ui.room.hidden = !S.inRoom;
-    if (S.inRoom) { ui.codeTxt.textContent = S.code; ui.card.hidden = true; }
+    if (S.inRoom) { ui.card.hidden = true; }
     updateMembers();
     updateVideoHint();
   }
@@ -512,7 +509,7 @@
     showRoom();
     setPartyFlag();
     if (!restored) {
-      sys(r.role === 'host' ? `Otaq hazırdır! Dəvət linkini və ya kodu dostuna göndər: ${r.code}` : `Otağa qoşuldun: ${r.code}`);
+      sys(r.role === 'host' ? 'Otaq hazırdır! Dəvəti dostuna göndər.' : 'Otağa qoşuldun.');
     }
     sendWhere();
     send({ t: 'wq' }); // başqaları harada olduğunu bildirsin
@@ -737,27 +734,18 @@
   $('.create').addEventListener('click', () => { if (needName()) startRoom('room:create'); });
   $('.join').addEventListener('click', () => {
     if (!needName()) return;
-    const code = ui.codeIn.value.replace(/\s/g, '').toUpperCase();
-    if (code.length !== 6) return status('Kod 6 simvoldur.');
+    const code = ui.codeIn.value.trim();
+    if (!code.startsWith('v4.')) return status('V4 dəvətini yapışdır.');
     startRoom('room:join', code);
   });
   ui.codeIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('.join').click(); });
-  $('.copy').addEventListener('click', () => {
-    navigator.clipboard.writeText(S.code).then(() => { $('.copy').textContent = 'Kopyalandı ✓'; setTimeout(() => ($('.copy').textContent = 'Kopyala'), 1500); }).catch(() => {});
-  });
-  // Dəvət linki: hazırkı səhifənin ünvanı + #biz-join=KOD. Dost açanda bu səhifəyə gəlir və otağa özü qoşulur.
-  function inviteLink() {
-    const base = location.href.split('#')[0];
-    const h = location.hash.replace(/^#/, '');
-    return base + '#' + (h ? h + '&' : '') + 'biz-join=' + S.code;
-  }
-  $('.invite').addEventListener('click', () => {
-    const link = inviteLink();
-    const b = $('.invite');
-    navigator.clipboard.writeText(link)
-      .then(() => { b.textContent = 'Kopyalandı ✓ — dostuna göndər'; setTimeout(() => (b.textContent = '🔗 Dəvət linkini kopyala'), 2000); })
-      .catch(() => {});
-    sys('Dəvət linki: ' + link);
+  $('.invite').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(S.code);
+      sys('Dəvət kopyalandı.');
+    } catch {
+      sys('Dəvəti kopyalamaq al?nmad?.');
+    }
   });
 
   $('.leave').addEventListener('click', async () => {
@@ -787,43 +775,7 @@
   // Panel yüklənəndən əvvəl tapılmış videolar da özünü bildirsin
   toFrames({ kind: 'whoHasVideo' });
 
-  const savedName = () => new Promise((res) => {
-    try { chrome.storage.local.get('bizName', (r) => res((r && r.bizName) || '')); } catch (e) { res(''); }
-  });
-
-  // Ünvanda #biz-join=KOD varsa götür və ünvandan sil (saytın öz linki təmiz qalsın)
-  function takeInvite() {
-    const m = location.hash.match(/[#&]biz-join=([A-Za-z0-9]{6})/);
-    if (!m) return null;
-    let rest = location.hash.replace(/[#&]?biz-join=[A-Za-z0-9]{6}/, '');
-    if (rest && !rest.startsWith('#')) rest = '#' + rest;
-    if (rest === '#') rest = '';
-    try { history.replaceState(history.state, '', location.pathname + location.search + rest); } catch (e) {}
-    return m[1].toUpperCase();
-  }
-
-  async function handleInvite(code) {
-    if (!code || S.busy) return;
-    if (S.inRoom && S.code === code) return setOpen(true);
-    setOpen(true);
-    const name = ui.nameIn.value.trim() || await savedName();
-    if (S.inRoom) { bg({ kind: 'room:leave' }); resetToLobby(''); }
-    ui.codeIn.value = code;
-    if (!name) {
-      status('Dəvət linki ilə gəldin! Adını yaz və Qoşul bas.');
-      ui.nameIn.focus();
-      return;
-    }
-    ui.nameIn.value = name; S.name = name;
-    startRoom('room:join', code);
-  }
-
-  // Səhifə yenilənsə və ya başqa səhifəyə keçsən, otaq fon prosesində yaşayır — davam edirik
-  const invite = takeInvite();
   bg({ kind: 'room:status' }).then((r) => {
-    if (r && r.inRoom) { ui.nameIn.value = r.name; enterRoom(r, true); sys(`Otaqdasan: ${r.code}`); }
-    if (invite) handleInvite(invite);
+    if (r && r.inRoom) { ui.nameIn.value = r.name; enterRoom(r, true); }
   });
-  // Eyni saytda link açılanda səhifə yenilənmir, yalnız # dəyişir
-  window.addEventListener('hashchange', () => handleInvite(takeInvite()));
 })();
