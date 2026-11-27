@@ -1,0 +1,198 @@
+// Birlikdə İzlə — fon prosesi.
+// 1) Tabın frame-ləri arasında poçtalyon (video iframe ↔ üst səhifə).
+// 2) Otaq bağlantısı: pulsuz ictimai MQTT serverləri (WebSocket, 443/8084 portları) üzərindən,
+//    mesajlar otaq kodundan çıxan açarla AES-GCM ilə şifrələnir. Port açmaq, TURN, P2P lazım deyil.
+importScripts('mqtt-lite.js');
+
+const BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://test.mosquitto.org:8081',
+];
+const ALPH = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const te = new TextEncoder();
+const td = new TextDecoder();
+const rooms = new Map(); // tabId -> room
+
+const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('');
+const newCode = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => ALPH[b % ALPH.length]).join('');
+
+async function sha(s) { return new Uint8Array(await crypto.subtle.digest('SHA-256', te.encode(s))); }
+async function deriveKey(code) {
+  const raw = await sha('birlikde-izle-v2|key|' + code);
+  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+async function topicFor(code) {
+  const h = await sha('birlikde-izle-v2|topic|' + code);
+  return 'birlikde-izle/v2/' + Array.from(h.slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+async function seal(room, obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, room.key, te.encode(JSON.stringify(obj))));
+  const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12);
+  return out;
+}
+async function open(room, u8) {
+  try {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u8.slice(0, 12) }, room.key, u8.slice(12));
+    return JSON.parse(td.decode(pt));
+  } catch (e) { return null; }
+}
+
+function toTab(tabId, ev) {
+  chrome.tabs.sendMessage(tabId, { to: 'top', kind: 'room:event', ev }, { frameId: 0 }).catch(() => {});
+}
+const memberCount = (room) => room.members.size + 1;
+const persist = () => {
+  const list = [...rooms.values()].map((r) => ({ tabId: r.tabId, code: r.code, name: r.name, role: r.role, myId: r.myId }));
+  chrome.storage.session.set({ rooms: list }).catch(() => {});
+};
+
+async function send(room, obj) {
+  obj.mid = rnd(8); obj.from = room.myId; obj.n = room.name;
+  room.seen.add(obj.mid);
+  const payload = await seal(room, obj);
+  room.clients.forEach((c) => { try { c.publish(room.topic, payload); } catch (e) {} });
+}
+
+async function onIncoming(room, u8) {
+  const m = await open(room, u8);
+  if (!m || m.from === room.myId || !m.mid || room.seen.has(m.mid)) return;
+  room.seen.add(m.mid);
+  if (room.seen.size > 500) room.seen = new Set([...room.seen].slice(-250));
+
+  const known = room.members.has(m.from);
+  if (m.t === 'bye') {
+    if (!known) return;
+    room.members.delete(m.from);
+    toTab(room.tabId, { type: 'members', n: memberCount(room) });
+    toTab(room.tabId, { type: 'msg', m });
+    return;
+  }
+  room.members.set(m.from, { name: m.n, last: Date.now() });
+  if (!known) toTab(room.tabId, { type: 'members', n: memberCount(room) });
+  if (m.t === 'hello') send(room, { t: 'here' });
+  if (m.t === 'here' || m.t === 'hello') room.gotAnswer = true;
+  if (m.t === 'ping') return;
+  if (m.t === 'here' && known) return;
+  toTab(room.tabId, { type: 'msg', m });
+}
+
+async function connectBroker(room, url) {
+  // Brauzer qəfil bağlansa, server bizim yerimizə "çıxdı" mesajı göndərir (eyni mid → bir dəfə göstərilir)
+  const will = { topic: room.topic, payload: await seal(room, { t: 'bye', mid: room.willMid, from: room.myId, n: room.name }) };
+  const c = new MqttLite({ url, clientId: 'bi-' + rnd(6), keepalive: 30, will });
+  c.onmessage = (topic, payload) => { if (rooms.get(room.tabId) === room) onIncoming(room, payload); };
+  c.onclose = () => {
+    room.clients = room.clients.filter((x) => x !== c);
+    if (rooms.get(room.tabId) !== room) return;
+    if (!room.clients.length) toTab(room.tabId, { type: 'status', text: 'Bağlantı kəsildi, yenidən qoşulur...' });
+    setTimeout(() => { if (rooms.get(room.tabId) === room) connectBroker(room, url).catch(() => {}); }, 3000);
+  };
+  await c.connect(10000);
+  if (rooms.get(room.tabId) !== room) { c.end(); return; }
+  c.subscribe(room.topic);
+  const wasEmpty = room.clients.length === 0;
+  room.clients.push(c);
+  if (wasEmpty && room.ready) toTab(room.tabId, { type: 'status', text: '' });
+}
+
+async function startRoom(tabId, { code, name, role, myId }, restoring) {
+  leaveRoom(tabId, true);
+  const room = {
+    tabId, code, name, role, myId: myId || rnd(6), willMid: rnd(8),
+    key: await deriveKey(code), topic: await topicFor(code),
+    clients: [], members: new Map(), seen: new Set(), ready: false, gotAnswer: false,
+    stats: { start: Date.now(), watched: 0, msgs: 0, waits: 0, reacts: {} },
+  };
+  rooms.set(tabId, room);
+  const results = await Promise.allSettled(BROKERS.map((u) => connectBroker(room, u)));
+  if (rooms.get(tabId) !== room) return { ok: false };
+  if (!room.clients.length) {
+    rooms.delete(tabId); persist();
+    return { ok: false, error: 'Heç bir serverə qoşulmaq alınmadı. İnterneti yoxla və yenidən cəhd et.' };
+  }
+  room.ready = true;
+  persist();
+  send(room, { t: 'hello' });
+  room.timer = setInterval(() => {
+    send(room, { t: 'ping' });
+    const now = Date.now();
+    for (const [id, mem] of room.members) {
+      if (now - mem.last > 65000) {
+        room.members.delete(id);
+        toTab(tabId, { type: 'msg', m: { t: 'bye', n: mem.name } });
+        toTab(tabId, { type: 'members', n: memberCount(room) });
+      }
+    }
+  }, 20000);
+  if (role === 'guest' && !restoring) {
+    setTimeout(() => { if (rooms.get(tabId) === room && !room.gotAnswer) toTab(tabId, { type: 'empty' }); }, 6000);
+  }
+  return { ok: true, code, role, name, myId: room.myId, n: memberCount(room), servers: room.clients.length, tried: results.length };
+}
+
+function leaveRoom(tabId, silent) {
+  const room = rooms.get(tabId);
+  if (!room) return;
+  rooms.delete(tabId);
+  clearInterval(room.timer);
+  const done = () => room.clients.forEach((c) => c.end());
+  if (silent) done(); else send(room, { t: 'bye' }).finally(() => setTimeout(done, 300));
+  persist();
+}
+
+// SW yenidən başlasa, otaqları bərpa et
+chrome.storage.session.get('rooms').then(({ rooms: list }) => {
+  (list || []).forEach((r) => {
+    chrome.tabs.get(r.tabId).then(() => startRoom(r.tabId, r, true)).catch(() => {});
+  });
+}).catch(() => {});
+
+chrome.tabs.onRemoved.addListener((tabId) => leaveRoom(tabId));
+
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  const tabId = sender.tab && sender.tab.id;
+  if (tabId == null || !msg) return;
+
+  // Frame-lər arası poçt
+  if (msg.to === 'top') { chrome.tabs.sendMessage(tabId, msg, { frameId: 0 }).catch(() => {}); return; }
+  if (msg.to === 'frames') { chrome.tabs.sendMessage(tabId, msg).catch(() => {}); return; }
+
+  // Otaq əmrləri (yalnız üst səhifədən)
+  switch (msg.kind) {
+    case 'room:create':
+      startRoom(tabId, { code: newCode(), name: msg.name, role: 'host' }).then(reply);
+      return true;
+    case 'room:join':
+      startRoom(tabId, { code: msg.code, name: msg.name, role: 'guest' }).then(reply);
+      return true;
+    case 'room:leave': {
+      const r = rooms.get(tabId);
+      const stats = r ? Object.assign({}, r.stats, { end: Date.now() }) : null;
+      leaveRoom(tabId); reply({ ok: true, stats });
+      return;
+    }
+    case 'room:stat': { // film gecəsi kartı üçün sayğaclar (səhifə yenilənsə də itmir)
+      const r = rooms.get(tabId);
+      if (!r) return;
+      if (msg.key.startsWith('r:')) { const e = msg.key.slice(2); r.stats.reacts[e] = (r.stats.reacts[e] || 0) + 1; }
+      else if (msg.key in r.stats) r.stats[msg.key] += msg.n || 1;
+      return;
+    }
+    case 'room:send': {
+      const room = rooms.get(tabId);
+      if (room) send(room, msg.data);
+      return;
+    }
+    case 'room:status': {
+      const r = rooms.get(tabId);
+      reply(r && r.ready ? { inRoom: true, code: r.code, role: r.role, name: r.name, myId: r.myId, n: memberCount(r) } : { inRoom: false });
+      return;
+    }
+  }
+});
+
+chrome.action.onClicked.addListener((tab) => {
+  chrome.tabs.sendMessage(tab.id, { to: 'top', kind: 'toggle' }, { frameId: 0 }).catch(() => {});
+});
