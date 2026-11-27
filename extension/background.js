@@ -8,6 +8,8 @@ const BROKERS = [
 ];
 const te = new TextEncoder();
 const td = new TextDecoder();
+const ROOM_TTL = 12 * 60 * 60 * 1000;
+const CLOCK_MARGIN = 2 * 60 * 1000;
 const rooms = new Map(); // tabId -> room
 
 const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -20,34 +22,41 @@ function decode64(value, length) {
 }
 
 function parseInvite(code) {
-  if (typeof code !== 'string' || code.length !== 69) return null;
-  const [version, id, secret] = code.split('.');
-  if (version !== 'v4') return null;
+  if (typeof code !== 'string' || code.length !== 80) return null;
+  const [version, id, secret, expires] = code.split('.');
+  if (version !== 'v4' || !/^\d{10}$/.test(expires)) return null;
   const roomId = decode64(id, 16);
   const inviteSecret = decode64(secret, 32);
-  return roomId && inviteSecret ? { roomId, inviteSecret, topic: 'birlikde-izle/v4/' + id } : null;
+  const expiresAt = Number(expires) * 1000;
+  if (expiresAt <= Date.now() || expiresAt > Date.now() + ROOM_TTL + CLOCK_MARGIN) return null;
+  return roomId && inviteSecret ? { roomId, inviteSecret, expiresAt, topic: 'birlikde-izle/v4/' + id } : null;
 }
 
 function newCode() {
-  return ['v4', b64(crypto.getRandomValues(new Uint8Array(16))), b64(crypto.getRandomValues(new Uint8Array(32)))].join('.');
+  return ['v4', b64(crypto.getRandomValues(new Uint8Array(16))), b64(crypto.getRandomValues(new Uint8Array(32))),
+    Math.floor((Date.now() + ROOM_TTL) / 1000)].join('.');
 }
 
-async function deriveKey({ roomId, inviteSecret }) {
+async function deriveKey({ roomId, inviteSecret, expiresAt }) {
   const key = await crypto.subtle.importKey('raw', inviteSecret, 'HKDF', false, ['deriveKey']);
   return crypto.subtle.deriveKey({
-    name: 'HKDF', hash: 'SHA-256', salt: roomId, info: te.encode('birlikde-izle/v4/aes-gcm'),
+    name: 'HKDF', hash: 'SHA-256', salt: roomId, info: te.encode('birlikde-izle/v4/aes-gcm|' + expiresAt),
   }, key, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+function gcm(room, iv) {
+  return { name: 'AES-GCM', iv, additionalData: room.aad, tagLength: 128 };
 }
 
 async function seal(room, obj) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, room.key, te.encode(JSON.stringify(obj))));
+  const ct = new Uint8Array(await crypto.subtle.encrypt(gcm(room, iv), room.key, te.encode(JSON.stringify(obj))));
   const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12);
   return out;
 }
 async function open(room, u8) {
   try {
-    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u8.slice(0, 12) }, room.key, u8.slice(12));
+    const pt = await crypto.subtle.decrypt(gcm(room, u8.subarray(0, 12)), room.key, u8.slice(12));
     return JSON.parse(td.decode(pt));
   } catch (e) { return null; }
 }
@@ -62,6 +71,7 @@ const persist = () => {
 };
 
 async function send(room, obj) {
+  if (Date.now() >= room.expiresAt) return;
   obj.mid = rnd(8); obj.from = room.myId; obj.n = room.name;
   room.seen.add(obj.mid);
   const payload = await seal(room, obj);
@@ -69,6 +79,7 @@ async function send(room, obj) {
 }
 
 async function onIncoming(room, u8) {
+  if (Date.now() >= room.expiresAt) return;
   const m = await open(room, u8);
   if (!m || m.from === room.myId || !m.mid || room.seen.has(m.mid)) return;
   room.seen.add(m.mid);
@@ -112,19 +123,24 @@ async function connectBroker(room, url) {
 
 async function startRoom(tabId, { code, name, role, myId }, restoring) {
   const invite = parseInvite(code);
-  if (!invite) return { ok: false, error: 'Etibarlı v4 dəvətini yapışdır.' };
+  if (!invite) return { ok: false, error: 'Dəvət yanlışdır və ya müddəti bitib.' };
   leaveRoom(tabId, true);
   const room = {
     tabId, code, name, role, myId: myId || rnd(6), willMid: rnd(8),
-    key: await deriveKey(invite), topic: invite.topic,
+    key: await deriveKey(invite), topic: invite.topic, expiresAt: invite.expiresAt, aad: te.encode('v4|' + invite.topic),
     clients: [], members: new Map(), seen: new Set(), ready: false, gotAnswer: false,
     stats: { start: Date.now(), watched: 0, msgs: 0, waits: 0, reacts: {} },
   };
   rooms.set(tabId, room);
+  room.expiryTimer = setTimeout(() => {
+    if (rooms.get(tabId) !== room) return;
+    toTab(tabId, { type: 'expired' });
+    leaveRoom(tabId, true);
+  }, room.expiresAt - Date.now());
   const results = await Promise.allSettled(BROKERS.map((u) => connectBroker(room, u)));
   if (rooms.get(tabId) !== room) return { ok: false };
   if (!room.clients.length) {
-    rooms.delete(tabId); persist();
+    leaveRoom(tabId, true);
     return { ok: false, error: 'Heç bir serverə qoşulmaq alınmadı. İnterneti yoxla və yenidən cəhd et.' };
   }
   room.ready = true;
@@ -152,6 +168,7 @@ function leaveRoom(tabId, silent) {
   if (!room) return;
   rooms.delete(tabId);
   clearInterval(room.timer);
+  clearTimeout(room.expiryTimer);
   const done = () => room.clients.forEach((c) => c.end());
   if (silent) done(); else send(room, { t: 'bye' }).finally(() => setTimeout(done, 300));
   persist();

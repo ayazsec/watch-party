@@ -137,7 +137,7 @@
       <button class="btn create">Otaq yarat</button>
       <div class="or">— və ya dostunun dəvəti ilə —</div>
       <div class="row">
-        <input class="codeIn" maxlength="69" placeholder="v4 dəvəti" spellcheck="false" autocomplete="off">
+        <input class="codeIn" maxlength="80" placeholder="v4 dəvəti" spellcheck="false" autocomplete="off">
         <button class="btn ghost join">Qoşul</button>
       </div>
       <div class="status"></div>
@@ -563,6 +563,7 @@
   function onRoomEvent(ev) {
     if (!S.inRoom) return;
     switch (ev.type) {
+      case 'expired': resetToLobby('Otağın müddəti bitdi. Yeni otaq yarat və yeni dəvəti paylaş.'); break;
       case 'members': S.memberCount = ev.n; updateMembers(); break;
       case 'status': sys(ev.text || 'Bağlantı bərpa olundu.', true); toast(null, ev.text || 'Bağlantı bərpa olundu.'); break;
       case 'empty': sys('Otaqda hələ heç kim yoxdur. Kodu yoxla; dost otaqdadırsa, o yazanda görünəcək.'); break;
