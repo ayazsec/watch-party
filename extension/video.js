@@ -5,10 +5,12 @@
 
   let video = null;
   let active = false;
-  let suppressUntil = 0;
+  let driftAfter = 0;
+  let programmaticSeek = null;
   let seekTimer, bufferTimer, effectTimer;
   let buffering = false;
   let mismatch = 0;
+  const echoes = { play: 0, pause: 0 };
   const effects = new Set();
   const reactions = ['😂', '😱', '❤️', '🔥', '👏', '😢'];
 
@@ -36,16 +38,29 @@
     return best;
   }
 
-  const quiet = (ms = 900) => { suppressUntil = Date.now() + ms; };
-  const userEvent = () => active && Date.now() > suppressUntil;
+  const deferDrift = (ms = 900) => { driftAfter = Date.now() + ms; };
+  function localChange(action) {
+    if (echoes[action]) { echoes[action]--; return false; }
+    if (!active) return false;
+    mismatch = 0;
+    return true;
+  }
+
   const events = {
-    play: () => { if (userEvent()) send({ action: 'play', time: video.currentTime }); },
-    pause: () => { if (userEvent() && !video.seeking && !buffering) send({ action: 'pause', time: video.currentTime }); },
+    play: () => { if (localChange('play')) send({ action: 'play', time: video.currentTime }); },
+    pause: () => {
+      if (!localChange('pause')) return;
+      send({ action: 'pause', time: video.currentTime });
+      ready();
+    },
     seeked: () => {
-      if (!userEvent()) return;
+      const applied = programmaticSeek !== null && Math.abs(video.currentTime - programmaticSeek) <= .05;
+      programmaticSeek = null;
+      if (!active || applied) return;
+      mismatch = 0;
       clearTimeout(seekTimer);
       seekTimer = setTimeout(() => {
-        if (userEvent() && video) send({ action: 'seek', time: video.currentTime, paused: video.paused });
+        if (active && video) send({ action: 'seek', time: video.currentTime, paused: video.paused });
       }, 350);
     },
     waiting: () => {
@@ -72,6 +87,9 @@
   function attach(next) {
     if (video === next) return;
     clearTimeout(seekTimer);
+    echoes.play = echoes.pause = 0;
+    programmaticSeek = null;
+    mismatch = driftAfter = 0;
     if (video) {
       ready();
       setRate(1);
@@ -138,31 +156,45 @@
   function seek(time, tolerance) {
     if (!Number.isFinite(time)) return;
     const target = Math.max(0, Math.min(time, Number.isFinite(video.duration) ? video.duration : Infinity));
-    if (Math.abs(video.currentTime - target) > tolerance) video.currentTime = target;
+    if (Math.abs(video.currentTime - target) <= tolerance) return;
+    clearTimeout(seekTimer);
+    programmaticSeek = target;
+    video.currentTime = target;
+  }
+
+  function pauseSilently() {
+    if (video.paused) return;
+    echoes.pause++;
+    video.pause();
   }
 
   function playSafe() {
     const target = video;
-    void target.play()?.catch(() => { if (active && video === target) send({ action: 'blocked' }); });
+    const result = target.play();
+    // An autoplay rejection can leave the element paused and never queue a play event.
+    if (!target.paused) echoes.play++;
+    void result?.catch((error) => {
+      if (error.name === 'NotAllowedError' && active && video === target) send({ action: 'blocked' });
+    });
   }
 
   function drift(msg) {
-    if (video.seeking || video.readyState < 3 || buffering || Date.now() < suppressUntil) return;
+    if (video.seeking || video.readyState < 3 || buffering || Date.now() < driftAfter) return;
     const time = msg.target + (msg.hostPaused ? 0 : Math.max(0, Date.now() - msg.at) / 1000);
     if (msg.hostPaused !== video.paused) {
       if (++mismatch < 2) return;
       mismatch = 0;
-      quiet(1500);
+      deferDrift(1500);
       setRate(1);
       seek(time, 1.2);
-      if (msg.hostPaused) video.pause(); else playSafe();
+      if (msg.hostPaused) pauseSilently(); else playSafe();
       return;
     }
     mismatch = 0;
     const diff = time - video.currentTime;
     const gap = Math.abs(diff);
-    if (video.paused) { if (gap > 1.5) { quiet(); seek(time, 1.5); } return; }
-    if (gap > 3) { quiet(); setRate(1); seek(time, 3); }
+    if (video.paused) { if (gap > 1.5) { deferDrift(); seek(time, 1.5); } return; }
+    if (gap > 3) { deferDrift(); setRate(1); seek(time, 3); }
     else if (gap > 1) setRate(diff > 0 ? 1.08 : .92);
     else if (gap > .3) setRate(diff > 0 ? 1.05 : .95);
     else setRate(1);
@@ -172,7 +204,13 @@
     if (sender.id !== chrome.runtime.id || sender.tab || msg?.to !== 'frames') return;
     if (msg.kind === 'partyState') {
       active = msg.active === true;
-      if (!active) { setRate(1); clearEffects(); ready(); }
+      if (!active) {
+        clearTimeout(seekTimer);
+        mismatch = driftAfter = 0;
+        setRate(1);
+        clearEffects();
+        ready();
+      }
       return;
     }
     if (msg.kind === 'whoHasVideo') { discover(true); return; }
@@ -183,20 +221,22 @@
       return;
     }
     if (msg.kind === 'cdPrep') {
-      quiet();
-      if (!video.paused) video.pause();
+      deferDrift();
+      pauseSilently();
       setRate(1);
       send({ action: 'cdTime', time: video.currentTime });
       return;
     }
     if (msg.kind === 'drift') { drift(msg); return; }
     if (msg.kind !== 'apply') return;
-    quiet();
+    mismatch = 0;
+    clearTimeout(seekTimer);
+    deferDrift();
     setRate(1);
     seek(msg.time, msg.action === 'seek' ? .05 : 1.2);
     const paused = msg.action === 'pause' || (msg.action === 'seek' && msg.paused === true);
     const playing = msg.action === 'play' || (msg.action === 'seek' && msg.paused === false);
-    if (paused && !video.paused) video.pause();
+    if (paused) pauseSilently();
     if (playing && video.paused) playSafe();
   });
 
