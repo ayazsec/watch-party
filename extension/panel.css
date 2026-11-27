@@ -83,3 +83,8 @@ button.primary { background: var(--red); border-color: #e45768; }
   #room { overflow-y: auto; }
   #messages { flex-basis: 160px; }
 }
+
+#iframe-settings { padding: 8px 12px; border-block-end: 1px solid var(--line); }
+#iframe-settings summary { cursor: pointer; color: var(--muted); }
+#iframe-origins { display: grid; gap: 6px; max-height: 160px; overflow-y: auto; margin-block-start: 8px; }
+#iframe-origins button { overflow-wrap: anywhere; text-align: start; }

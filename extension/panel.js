@@ -95,6 +95,20 @@
     $('members').textContent = room ? room.n + ' nəfər' : '';
   }
 
+  function renderIframeOrigins(origins) {
+    $('iframe-settings').hidden = !origins?.length;
+    $('iframe-origins').replaceChildren(...(origins || []).map((origin) => makeButton(origin, async () => {
+      const current = generation;
+      const url = new URL(origin);
+      try {
+        const allowed = await chrome.permissions.request({ origins: [url.protocol + '//' + url.hostname + '/*'] });
+        if (current !== generation) return;
+        if (allowed) await act('iframe', { origin });
+        else status('Pleyer üçün icazə verilmədi.');
+      } catch { if (current === generation) status('Pleyer icazəsi alınmadı.'); }
+    })));
+  }
+
   function renderSnapshot(data) {
     room = data.room;
     origin = data.origin;
@@ -111,6 +125,7 @@
     }
     renderMembers();
     renderPlayer();
+    if (data.iframeOrigins) renderIframeOrigins(data.iframeOrigins);
     renderDestination();
     const feed = $('messages');
     feed.replaceChildren(...(room?.history || []).map(renderLine));
@@ -168,6 +183,7 @@
   }
 
   function renderEvent(e) {
+    if (e.type === 'iframe-options') { renderIframeOrigins(e.origins); return; }
     if (e.type === 'video') { hasVideo = e.hasVideo; renderPlayer(); return; }
     if (e.type === 'focus') { focusTarget(e.target); return; }
     if (!room) return;
@@ -207,6 +223,8 @@
     $('lobby').hidden = true;
     $('room').hidden = true;
     $('members').hidden = true;
+    $('iframe-settings').open = false;
+    renderIframeOrigins([]);
     $('card').hidden = true;
     $('invite').value = '';
     $('chat-input').value = '';

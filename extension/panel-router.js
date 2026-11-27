@@ -30,6 +30,7 @@ function snapshot(panel, tab) {
   const room = rooms.get(tab.id);
   emitPanel(panel, {
     kind: 'snapshot', room: roomForPanel(room), origin: shareableOrigin(tab.url), hasVideo: playerAvailable(tab.id),
+    iframeOrigins: playerAccess.get(tab.id)?.candidates || [],
   });
 }
 
@@ -56,12 +57,16 @@ async function bindPanel(panel, data) {
     shortcuts.delete(tab.id);
   }
   player(tab.id, { kind: 'whoHasVideo' });
+  void refreshPlayers(tab.id);
 }
 
 async function panelCommand(panel, data, tab) {
   const room = rooms.get(tab.id);
   switch (data.kind) {
     case 'snapshot': return { refresh: true };
+    case 'iframe':
+      if (await approveFrame(tab.id, data.origin)) return { refresh: true };
+      return { error: 'Bu iframe üçün icazə və ya aktiv tab dəyişib.' };
     case 'create': case 'join': {
       if (!isName(data.name)) return { error: 'Əvvəl adını yaz.' };
       const role = data.kind === 'create' ? 'host' : 'guest';
@@ -164,5 +169,7 @@ function openPartyPanel(tab, focus) {
 }
 
 chrome.commands.onCommand.addListener((command, tab) => {
-  if (command === 'chat' || command === 'reactions') openPartyPanel(tab, command);
+  if (command !== 'chat' && command !== 'reactions') return;
+  openPartyPanel(tab, command);
+  if (Number.isInteger(tab?.id)) void activatePlayer(tab.id).catch(() => {});
 });

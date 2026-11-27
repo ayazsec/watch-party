@@ -6,7 +6,9 @@
   "permissions": [
     "storage",
     "sidePanel",
-    "activeTab"
+    "activeTab",
+    "scripting",
+    "webNavigation"
   ],
   "background": {
     "service_worker": "background.js"
@@ -15,19 +17,6 @@
     "default_title": "Birlikdə İzlə"
   },
   "minimum_chrome_version": "116",
-  "content_scripts": [
-    {
-      "matches": [
-        "<all_urls>"
-      ],
-      "js": [
-        "video.js"
-      ],
-      "all_frames": true,
-      "match_about_blank": true,
-      "run_at": "document_idle"
-    }
-  ],
   "side_panel": {
     "default_path": "panel.html"
   },
@@ -44,5 +33,9 @@
       },
       "description": "Reaksiyaları aç"
     }
-  }
+  },
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ]
 }

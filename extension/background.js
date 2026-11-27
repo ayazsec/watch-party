@@ -1,5 +1,5 @@
 // Otaq trafiki və video frame-ləri üçün service worker.
-importScripts('mqtt-lite.js', 'protocol.js', 'room-control.js', 'panel-router.js');
+importScripts('mqtt-lite.js', 'protocol.js', 'room-control.js', 'player-access.js', 'panel-router.js');
 
 const BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -284,7 +284,7 @@ function leaveRoom(tabId, silent) {
   void chrome.storage.session.remove(storageKey(tabId)).catch(() => {});
 }
 
-const startup = chrome.storage.session.get(null).then(async (state) => {
+const startup = Promise.all([chrome.storage.session.get(null), accessStartup]).then(async ([state]) => {
   await Promise.all(Object.entries(state).map(async ([key, data]) => {
     if (key === 'rooms') return chrome.storage.session.remove(key);
     if (!key.startsWith('room:')) return;
@@ -335,4 +335,7 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   }).catch(() => {});
 });
 
-chrome.action.onClicked.addListener((tab) => openPartyPanel(tab));
+chrome.action.onClicked.addListener((tab) => {
+  openPartyPanel(tab);
+  if (Number.isInteger(tab.id)) void activatePlayer(tab.id).catch(() => {});
+});
